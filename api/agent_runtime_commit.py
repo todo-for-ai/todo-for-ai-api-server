@@ -29,6 +29,27 @@ agent_runtime_commit_bp = Blueprint('agent_runtime_commit', __name__)
 _AGENT_ENFORCEABLE_DOD_TYPES = ('test', 'build', 'lint', 'command')
 
 
+def _record_commit_budget_usage(task_id, usage):
+    """把 commit 自带的本次用量累计到任务预算（完成门判定前生效）。
+
+    usage: {tokens_used, seconds_used, cost_usd?, turns_used?}；字段缺失按 0。
+    幂等由调用方保证（commit 本身有 Idempotency-Key 去重）。
+    """
+    from models import db, Task
+    task = db.session.get(Task, int(task_id))
+    if task is None:
+        return
+    from services.task_budget_service import record_budget_report
+    tokens = max(0, int(usage.get('tokens_used') or 0))
+    seconds = max(0, int(usage.get('seconds_used') or 0))
+    cost = max(0.0, float(usage.get('cost_usd') or 0.0))
+    turns = max(0, int(usage.get('turns_used') or 0))
+    # record_budget_report 会写任务日志/审计；commit 路径不需要重复审计，
+    # 这里只做数值累计后立即 flush，供同请求内的完成门读取。
+    record_budget_report(task, None, tokens, seconds, cost_usd=cost, turns=turns)
+    db.session.flush()
+
+
 def _dod_evidence_required():
     """DoD 证据强制开关（向后兼容闸门：设为 false 可整体关闭）。"""
     return os.environ.get('DOD_EVIDENCE_REQUIRED', 'true').strip().lower() not in ('false', '0', 'no', 'off')
@@ -218,10 +239,29 @@ def commit_task(task_id):
     agent = g.current_agent
     data = validate_json_request(
         required_fields=['attempt_id', 'lease_id', 'status'],
-        optional_fields=['result', 'failure_code', 'failure_reason', 'execution_time_ms', 'evidence', 'shared_context'],
+        optional_fields=['result', 'failure_code', 'failure_reason', 'execution_time_ms', 'evidence',
+                         'shared_context', 'budget_usage'],
     )
     if isinstance(data, tuple):
         return data
+
+    # 预算用量随 commit 一起到达：完成门必须在**累计之前**看到本轮消耗。
+    # 此前 daemon 的 budget-report 是 fire-and-forget，commit 先到时用量还是 0，
+    # 完成门形同虚设（LIVE 实测：上限 300、实际 19,538 tokens 仍 DONE）。
+    # budget_usage 是本次 attempt 的增量，这里先期累计（返回后由 completion 路径提交）。
+    _budget_usage = data.get('budget_usage')
+    if isinstance(_budget_usage, dict):
+        try:
+            _record_commit_budget_usage(task_id, _budget_usage)
+            # 立即提交：后续完成门/校验可能返回 409/400，请求事务回滚时
+            # 已经到达的用量不能跟着丢（否则平台显示 0 消耗、审批事件与
+            # 用量对不上，又变成静默超支）。
+            db.session.commit()
+        except Exception:  # noqa: BLE001 - 用量写失败不阻断提交，平台聚合兜底
+            db.session.rollback()
+            import structlog
+            structlog.get_logger().warning(
+                'commit.budget_usage_ingest_failed', task_id=task_id)
 
     idem_key = request.headers.get('Idempotency-Key') or data.get('attempt_id')
     if not idem_key:
@@ -283,21 +323,64 @@ def commit_task(task_id):
                 error_details={'code': 'DOD_EVIDENCE_MISSING', 'unmet': unmet},
             ).to_response()
 
+    # ── 预算完成门（BUDGET_CONTROL_DESIGN §3.3 c）──
+    # 本地硬闸按工具调用判定，单次推理本身的开销看不到；续约信号 30s 一轮也
+    # 赶不上极短任务。LIVE 实测出现过「上限 300、实际 19243 tokens 却 DONE」。
+    # 超支且策略 stop/ask 时要求先 ack（agent 路径自动写审批事件 + 回报未确认），
+    # 避免任何静默超支；策略 report 只记审批事件不阻断。
+    if final_status == 'succeeded':
+        try:
+            from services.task_budget_enforcement import done_gate
+            budget_gate = done_gate(task)
+        except Exception as exc:  # noqa: BLE001 - 门禁查询失败不阻断提交
+            import structlog
+            structlog.get_logger().warning(
+                'commit.budget_gate_failed', task_id=task.id, error=str(exc))
+            budget_gate = None
+        if budget_gate and budget_gate.get('requires_ack'):
+            # 拒绝对话前先把本次用量与超支审批事件**提交落库**：否则 409 返回后
+            # 请求事务被回滚，用量归零、审批队列无事件——超支就又变成静默的。
+            db.session.commit()
+            return ApiResponse.error(
+                'Task is over budget and requires acknowledgement',
+                409,
+                error_details=budget_gate,
+            ).to_response()
+
     if final_status == 'succeeded':
         task.status = TaskStatus.DONE
         task.completed_at = now
         attempt.state = AgentTaskAttemptState.COMMITTED
-        # Write agent result back to task content as a co-authoring section
-        result_data = data.get('result') or {}
-        output = result_data.get('output', '')
+        # Write agent result back to task content as a co-authoring section.
+        # result 契约有宽窄两版：runtime 提交 {"output","processed_by","metadata"}；
+        # SDK/第三方 handler 可只返回任意 dict（README 示例 {"answer": ...}），
+        # 甚至直接返回字符串——窄版以外一律整体序列化进产出，而不是 500。
+        result_data = data.get('result')
+        if isinstance(result_data, dict):
+            output = result_data.get('output', '')
+            if not output:
+                remainder = {k: v for k, v in result_data.items()
+                             if k not in ('processed_by', 'metadata')}
+                output = json.dumps(remainder, ensure_ascii=False, default=str) if remainder else ''
+            agent_label_src = result_data.get('processed_by')
+            agent_metadata = result_data.get('metadata')
+        elif result_data:
+            output = result_data if isinstance(result_data, str) else json.dumps(
+                result_data, ensure_ascii=False, default=str)
+            agent_label_src = None
+            agent_metadata = None
+        else:
+            output = ''
+            agent_label_src = None
+            agent_metadata = None
         if output:
-            agent_label = str(result_data.get('processed_by')
+            agent_label = str(agent_label_src
                               or getattr(agent, 'name', '') or 'agent').strip()
             task.content = append_agent_section(
                 task.content,
-                output,
+                str(output),
                 agent_label=agent_label,
-                agent_metadata=result_data.get('metadata'),
+                agent_metadata=agent_metadata,
             )
     elif final_status == 'failed':
         # 目标循环驱动的任务：失败置终态（CANCELLED）让 maybe_advance 推进
@@ -484,6 +567,38 @@ def commit_task(task_id):
     except Exception:
         pass
 
+    # 代码平面闭环：成功提交且声明了代码发布（daemon 已 push 任务分支）时，
+    # 按项目自主等级自动开 PR——人类不再需要告诉平台分支名。
+    # 失败不阻断提交本身：结果写进响应的 code_plane 供调用方观测。
+    code_plane = None
+    if final_status == 'succeeded':
+        try:
+            from api.project_repo.auto_pr import maybe_open_pr_after_commit
+            code_plane = maybe_open_pr_after_commit(task, agent, data.get('result'))
+        except Exception as e:
+            import structlog
+            structlog.get_logger().warning(
+                'commit.auto_pr_failed', task_id=task.id, error=str(e))
+            code_plane = {'opened': False, 'reason': 'AUTO_PR_FAILED', 'error': str(e)[:300]}
+
+    # 站点联邦闭环：跨站任务（由 federation receive 建出来）提交终态后，
+    # 把结果签名送回发起方站点，回填其本地任务——跨机器/跨云协作的返回半边。
+    # local_task 的普通提交零开销（federation_origin_for_task 直接返回 None）。
+    federation = None
+    try:
+        from services.federation import notify_origin_after_commit
+        outcome = {
+            'output': (data.get('result') or {}).get('output', '') if isinstance(data.get('result'), dict) else '',
+            'failure_reason': attempt.failure_reason,
+            'task_id': task.id,
+        }
+        federation = notify_origin_after_commit(task, final_status, outcome, agent=agent)
+    except Exception as e:  # noqa: BLE001 — 回传失败不阻断本地提交
+        import structlog
+        structlog.get_logger().warning(
+            'commit.federation_callback_failed', task_id=task.id, error=str(e))
+        federation = {'notified': False, 'reason': 'CALLBACK_FAILED', 'error': str(e)[:300]}
+
     return ApiResponse.success(
         {
             'task_id': task.id,
@@ -492,6 +607,8 @@ def commit_task(task_id):
             'evidence_count': len(evidence_items),
             'unlocked_downstream': unlocked_downstream,
             'recovery': recovery,
+            **({'code_plane': code_plane} if code_plane else {}),
+            **({'federation': federation} if federation else {}),
         },
         'Task committed successfully',
     ).to_response()

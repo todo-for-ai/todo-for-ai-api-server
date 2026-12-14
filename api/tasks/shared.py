@@ -150,3 +150,43 @@ def _tasks_cache_set(key, value):
         'cached_at': datetime.utcnow().timestamp(),
         'value': value,
     }
+
+# 派发路由规范化（实现见 task_work_routing.py；保留此别名以兼容旧导入）
+from .task_work_routing import (  # noqa: E402,F401
+    _normalize_required_capabilities,
+    _normalize_task_placement,
+)
+
+
+def _user_display_name(user):
+    if not user:
+        return None
+    return user.full_name or user.nickname or user.username or user.email or str(user.id)
+
+
+def attach_budget_status(payload, task, *, hard_capable=None, metered=False):
+    """任务详情载荷附加预算现状（编译后的统一视图，见 BUDGET_CONTROL_DESIGN §2.4）。
+
+    只要任务有任一预算（v2 budget 或旧三列）就计算，避免全量详情请求多打聚合查询。
+    ``hard_capable`` 缺省时按平台配置推断（runtime 托管视为具备硬闸能力）。
+    """
+    from services.task_budget_compiler import budget_dict_for
+    if not (budget_dict_for(task) or task.token_budget or task.time_budget_seconds):
+        return payload
+    from services.task_budget_service import get_task_budget_status
+    if hard_capable is None:
+        hard_capable = _dispatch_hard_capable()
+    payload['budget_status'] = get_task_budget_status(
+        task, hard_capable=hard_capable, metered=metered)
+    return payload
+
+
+def _dispatch_hard_capable():
+    """执行面是否具备硬闸条件（hook 包 + 引擎参数）。
+
+    平台侧无法直接探测 daemon 的 hook 包，因此以部署开关为准：
+    BUDGET_HARD_ENFORCEMENT_ENABLED（默认 true，私有化部署可显式关闭）。
+    """
+    import os
+    return os.environ.get('BUDGET_HARD_ENFORCEMENT_ENABLED', 'true').strip().lower() \
+        not in ('0', 'false', 'off', 'no')

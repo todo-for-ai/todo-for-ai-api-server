@@ -45,6 +45,10 @@ CODE_CATEGORY_MAP = {
     "INSUFFICIENT_CREDITS": "quota_exhausted",
     "BILLING_ERROR": "quota_exhausted",
     "PAYMENT_REQUIRED": "quota_exhausted",
+    # 任务预算耗尽（BUDGET_CONTROL_DESIGN §3.3）：不重试（重试只会继续烧预算），
+    # 写审批事件交人决定追加额度或收尾
+    "BUDGET_EXCEEDED": "budget_exceeded",
+    "TASK_BUDGET_EXCEEDED": "budget_exceeded",
 }
 
 REASON_KEYWORDS = (
@@ -69,6 +73,11 @@ REASON_KEYWORDS = (
     ("billing", "quota_exhausted"),
     ("payment required", "quota_exhausted"),
     ("usage limit", "quota_exhausted"),
+    # 任务预算耗尽（本地硬闸/平台兜底停机后的失败文本）
+    ("token 预算已耗尽", "budget_exceeded"),
+    ("时长预算已耗尽", "budget_exceeded"),
+    ("budget exceeded", "budget_exceeded"),
+    ("max_budget_usd", "budget_exceeded"),
 )
 
 CATEGORY_LABELS = {
@@ -79,11 +88,12 @@ CATEGORY_LABELS = {
     "auth_error": "认证/权限错误",
     "transient": "瞬时错误",
     "quota_exhausted": "API 额度/计费耗尽",
+    "budget_exceeded": "任务预算耗尽",
     "unknown": "未分类失败",
 }
 
 # 不可重试的资源级故障：不生成修复子任务，直接熔断派发 + 升级人工
-NON_RETRYABLE_CATEGORIES = {"quota_exhausted"}
+NON_RETRYABLE_CATEGORIES = {"quota_exhausted", "budget_exceeded"}
 
 # 默认重试封顶（可被 agent.max_retry / 预算覆盖，此处为服务级缺省；
 # 部署可用 FAILURE_REPAIR_MAX_ATTEMPTS 调节，长跑场景建议放宽）
@@ -265,6 +275,23 @@ def handle_failed_commit(task, agent, attempt_id: str,
     # 用户；循环/普通任务都不生成修复子任务、不计重试封顶。
     if category in NON_RETRYABLE_CATEGORIES and workspace_id:
         from services.quota_guard import raise_quota_exhausted
+
+        if category == 'budget_exceeded':
+            # 任务预算耗尽：写超支审批事件（同任务同维度幂等），不走 quota 熔断
+            # （额度没耗尽，是这个任务的预算到了；重试只会继续烧预算）。
+            # 幂等按「任务 + 维度」而非 attempt：重试多次也只打扰人一次。
+            from services.task_budget_enforcement import raise_task_budget_exceeded
+            budget_event = raise_task_budget_exceeded(
+                task, agent, reason=failure_reason or failure_code or '',
+            )
+            db.session.flush()
+            db.session.commit()
+            return {
+                "action": "escalated_budget_exceeded",
+                "category": category,
+                "failed_attempts": failed_attempts,
+                "budget_event": budget_event,
+            }
 
         quota_report = raise_quota_exhausted(
             workspace_id, task, agent,

@@ -25,7 +25,7 @@ from models import db
 logger = structlog.get_logger()
 
 # 代码侧声明的部署 schema 版本（对应 migrations/versions 最新编号）
-DEPLOY_SCHEMA_VERSION = 16
+DEPLOY_SCHEMA_VERSION = 39
 
 # 必需配置项：缺失 → error
 REQUIRED_ENV_KEYS = (
@@ -55,6 +55,11 @@ EXPECTED_SCHEMA: List[Dict[str, Any]] = [
     {'migration': '000014 task parent indexes', 'table': 'tasks', 'columns': ['parent_task_id']},
     {'migration': '000015 audit project ids', 'table': 'agent_audit_events', 'columns': ['project_id']},
     {'migration': '000016 user theme', 'table': 'user_settings', 'columns': ['theme']},
+    {'migration': '000017-000036 platform', 'table': 'agent_role_templates', 'columns': []},
+    {'migration': '000032 llm metrics', 'table': 'llm_call_metrics', 'columns': ['call_id', 'task_id', 'total_tokens']},
+    {'migration': '000037 task budget', 'table': 'tasks', 'columns': ['token_budget', 'time_budget_seconds', 'budget_policy']},
+    {'migration': '000038 task budget usage', 'table': 'tasks', 'columns': ['budget_used_tokens', 'budget_used_seconds']},
+    {'migration': '000039 task budget v2', 'table': 'tasks', 'columns': ['budget', 'budget_enforcement', 'budget_used_cost_usd', 'budget_used_turns']},
 ]
 
 # 基础 schema 特征（更早功能，缺失即核心能力受损）
@@ -280,8 +285,14 @@ def _check_agents_overview() -> List[Dict[str, Any]]:
         return checks
 
     try:
-        from api.agent_runtime_websocket import _CONNECTED_AGENT_IDS
-        online = len(_CONNECTED_AGENT_IDS)
+        # 只读已加载模块的注册表（不执行 import）：services 层不得 import api 层
+        # （分层棘轮）。Web 进程中该模块必然已在 sys.modules；脚本自检时自然跳过。
+        import sys as _sys
+        _ws_mod = _sys.modules.get('api.agent_runtime_websocket')
+        _connected = getattr(_ws_mod, '_CONNECTED_AGENT_IDS', None) if _ws_mod else None
+        if _connected is None:
+            raise LookupError('agent websocket registry not loaded (non-web process)')
+        online = len(_connected)
         _add_runtime_check(
             checks, 'runtime.ws_connected', 'pass' if online else 'warning',
             f'{online} agent(s) connected via websocket (this process)',

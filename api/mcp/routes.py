@@ -8,13 +8,16 @@ from api.base import handle_api_error
 from . import mcp_bp
 from .auth import require_api_token_auth
 from .handlers import (
+    ack_task_overrun,
     create_task,
     get_project_info,
     get_project_tasks_by_name,
     get_task_by_id,
+    get_task_budget,
     get_task_evidence,
     list_my_tasks,
     report_progress,
+    report_task_budget,
     request_approval,
     search_tasks,
     set_task_dod,
@@ -29,6 +32,9 @@ TOOL_HANDLERS = {
     'get_project_tasks_by_name': get_project_tasks_by_name,
     'get_task_by_id': get_task_by_id,
     'get_task_evidence': get_task_evidence,
+    'get_task_budget': get_task_budget,
+    'ack_task_overrun': ack_task_overrun,
+    'report_task_budget': report_task_budget,
     'list_my_tasks': list_my_tasks,
     'report_progress': report_progress,
     'request_approval': request_approval,

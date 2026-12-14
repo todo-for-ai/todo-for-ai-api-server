@@ -83,7 +83,10 @@ class TestGetUsageGaps:
             state="succeeded",
         ))
         db.session.commit()
-        assert get_usage(budget) == {"used": 30, "not_tracked": False}
+        # 固定 now 在当月内：避免用例随日历推进而失效
+        assert get_usage(budget, now=datetime(2026, 9, 8, 12, 0, 0)) == {
+            "used": 30, "not_tracked": False,
+        }
 
     def test_concurrent_agent_scope_filter(self):
         budget = _budget(scope_type="agent", agent_id=31,
@@ -94,7 +97,10 @@ class TestGetUsageGaps:
             expires_at=datetime(2026, 9, 30), active=True,
         ))
         db.session.commit()
-        assert get_usage(budget) == {"used": 1, "not_tracked": False}
+        # 固定 now 在租约过期前：避免用例随日历推进而失效
+        assert get_usage(budget, now=datetime(2026, 9, 15, 12, 0, 0)) == {
+            "used": 1, "not_tracked": False,
+        }
 
     def test_unknown_resource_not_tracked(self):
         budget = _budget(resource="gpu_hours")

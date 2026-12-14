@@ -4,7 +4,7 @@
 
 import enum
 from datetime import datetime
-from sqlalchemy import Column, String, Text, Enum, Integer, BigInteger, ForeignKey, DateTime, DECIMAL, JSON, Boolean
+from sqlalchemy import Column, String, Text, Enum, Integer, BigInteger, ForeignKey, DateTime, DECIMAL, JSON, Boolean, Float
 from sqlalchemy.orm import relationship
 from .base import BaseModel, db
 
@@ -79,7 +79,28 @@ class Task(BaseModel):
 
     # 验证门（DoD）：任务完成标准与自主度埋点
     dod = Column(JSON, comment='完成标准 (JSON数组, 如 [{"type":"test","value":"pytest"}]); 空表示无机器验证要求')
+    placement = Column(JSON, comment='执行节点放置要求（跨机器派发路由：region/required_node_labels/node_labels/node_key/prefer_region）')
     human_intervention_count = Column(Integer, default=0, nullable=False, comment='人工干预次数（自主完成率 ACR 埋点）')
+
+    # 任务级预算（给执行 Agent 的「这次大概能花多少」提示）。
+    # 与 Budget 表（作用域级硬上限）互补：这里描述**单个任务**的目标额度，
+    # 随派发 payload 下发，Agent 据此自我约束（少调用、早收敛），
+    # 超了也能继续跑但会上报 overrun，便于人决定是否追加。
+    token_budget = Column(BigInteger, nullable=True, comment='本任务 Token 预算（软约束，NULL=不限）')
+    time_budget_seconds = Column(Integer, nullable=True, comment='本任务时长预算（软约束，NULL=不限）')
+    budget_policy = Column(JSON, comment='预算策略：on_overrun=report|stop，note 等')
+    # Agent 主动回报的累计用量（budget-report 入口累加）。正常口径优先用
+    # llm_call_metrics / agent_task_attempts 聚合，这两列是缺数据源时的回退，
+    # 也是 Agent 自己唯一知道真实消耗时（CLI 引擎未上报 usage）的来源。
+    budget_used_tokens = Column(BigInteger, nullable=True, comment='Agent 回报的累计 Token 用量')
+    budget_used_seconds = Column(Integer, nullable=True, comment='Agent 回报的累计执行秒数')
+    # 预算 v2（BUDGET_CONTROL_DESIGN §2.3）：统一预算结构，含 max/min 与策略。
+    # 旧三列保留并与之双向映射，旧客户端零破坏；读侧以本列优先、缺失时回退旧列。
+    budget = Column(JSON, comment='预算 v2：{tokens_max,tokens_min,time_seconds_max,time_seconds_min,cost_usd_max,turns_max,on_overrun,on_underflow,note}')
+    # 强制等级（§2.5）：metered/enforced/observed/unverified；不允许静默降级。
+    budget_enforcement = Column(String(20), nullable=True, comment='预算强制等级: metered/enforced/observed/unverified')
+    budget_used_cost_usd = Column(Float, nullable=True, comment='累计成本（美元），引擎上报后累计')
+    budget_used_turns = Column(Integer, nullable=True, comment='累计回合数（引擎上报后累计）')
 
     # 子任务 / 依赖
     parent_task_id = Column(BigInteger, ForeignKey('tasks.id'), nullable=True, index=True, comment='父任务ID（子任务指向父任务）')
@@ -124,7 +145,17 @@ class Task(BaseModel):
         result['blocking_task_ids'] = self.blocking_task_ids or []
         result['blocked_by_task_ids'] = self.blocked_by_task_ids or []
         result['dod'] = self.dod or []
+        result['placement'] = self.placement or {}
         result['human_intervention_count'] = self.human_intervention_count or 0
+        result['token_budget'] = self.token_budget
+        result['time_budget_seconds'] = self.time_budget_seconds
+        result['budget_policy'] = self.budget_policy or {}
+        result['budget_used_tokens'] = self.budget_used_tokens or 0
+        result['budget_used_seconds'] = self.budget_used_seconds or 0
+        result['budget'] = self.budget or {}
+        result['budget_enforcement'] = self.budget_enforcement or 'unverified'
+        result['budget_used_cost_usd'] = self.budget_used_cost_usd or 0.0
+        result['budget_used_turns'] = self.budget_used_turns or 0
         # 格式化时间字段
         if self.due_date:
             result['due_date'] = self.due_date.isoformat()

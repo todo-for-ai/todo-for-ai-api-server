@@ -218,7 +218,7 @@ def raise_budget_exceeded(workspace_id: int, violations: List[Dict[str, Any]],
             'context': context,
             'requested_at': now.isoformat(),
         }
-        _dbg_ev = AgentTaskEvent(
+        event = AgentTaskEvent(
             task_id=int(task_id),
             attempt_id='',
             agent_id=context.get('agent_id'),
@@ -231,15 +231,11 @@ def raise_budget_exceeded(workspace_id: int, violations: List[Dict[str, Any]],
                     f"{violation.get('used')}/{violation.get('limit')}",
             created_by='system:budget',
         )
-        db.session.add(_dbg_ev)
-        from sqlalchemy import inspect as _insp
-        print('DBG_not_added=', _dbg_ev not in db.session, 'session=', id(db.session),
-              'in_new=', _insp(_dbg_ev).persistent or _insp(_dbg_ev).pending)
-        from sqlalchemy import text as _t
-        try:
-            print('DBG_pre_commit_count=', db.session.execute(_t("select count(*) from agent_task_events")).scalar())
-        except Exception as _e:
-            print('DBG_pre_commit_err=', _e)
+        db.session.add(event)
+        # 幂等窗依赖事件已落库：write_agent_audit 内部 inspect(has_table) 会
+        # 在单连接池（SQLite StaticPool）下触发 BEGIN/ROLLBACK，把同事务里
+        # 尚未提交的事件一起回滚。先提交事件，再写审计，二者互不牵连。
+        db.session.commit()
         try:
             # write_agent_audit 读取请求头；触发引擎等非请求上下文下降级为日志
             write_agent_audit(
@@ -256,20 +252,6 @@ def raise_budget_exceeded(workspace_id: int, violations: List[Dict[str, Any]],
             logger.warning("budget.exceeded_audit_no_request_context", violation=violation)
         created.append(interaction_id)
     if created:
-        try:
-            db.session.flush()
-            from sqlalchemy import text as _t3
-            print('DBG_flush_count=', db.session.execute(_t3("select count(*) from agent_task_events")).scalar())
-            db.session.commit()
-            print('DBG_committed_ok')
-        except Exception as _e:
-            import traceback as _tb
-            print('DBG_commit_error=', repr(_e))
-            _tb.print_exc()
-    try:
-        from sqlalchemy import text as _t2
-        print('DBG_post_commit_count=', db.session.execute(_t2("select count(*) from agent_task_events")).scalar())
-        print('DBG_session_id=', id(db.session))
-    except Exception as _e:
-        print('DBG_post_commit_err=', _e)
+        # 审计写入的剩余变更统一提交（事件本身已在循环内逐条提交）
+        db.session.commit()
     return created

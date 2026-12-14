@@ -4,7 +4,7 @@ Agent Runtime Pull / Lease API
 
 import json
 from datetime import timedelta
-from sqlalchemy import or_
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
 from flask import Blueprint, g, current_app
 from models import (
@@ -223,38 +223,244 @@ def _unsatisfied_blocker_ids(task, apply_settle=True):
     return [blocker_id for blocker_id in blocker_ids if _still_blocked(blocker_id)]
 
 
+def _build_pull_item(task, attempt_id, lease_id, lease_exp):
+    """构造 pull 响应里的单条任务项（payload + 上游交接上下文）。
+
+    项目绑定了仓库时追加两类字段，让 daemon 能把「任务 → 代码 → PR」走到无人值守：
+    - payload.repo.work_branch / branch_prefix：任务工作分支名（daemon push 到这里）；
+    - payload.lease_env：仓库凭据，经任务租约下发，daemon 仅以进程环境注入 git
+      （不写 URL、不落盘），随任务结束失效。
+    """
+    try:
+        content_payload = json.loads(task.content) if task.content else {}
+        if not isinstance(content_payload, dict):
+            content_payload = {"content": task.content}
+    except Exception:
+        content_payload = {"content": task.content}
+
+    # 依赖交接：上游（blocked_by）任务的 shared_context 随派发注入，
+    # 下游 Agent 无需显式拉取即可拿到上游产出（读取失败不阻断派发）
+    upstream = []
+    try:
+        from services.task_handoff import upstream_context_entries
+        upstream = upstream_context_entries(task)
+    except Exception:
+        upstream = []
+
+    content_payload, lease_env = _enrich_repo_dispatch(task, content_payload)
+    task_budget = _build_task_budget(task)
+
+    return {
+        'task_id': task.id,
+        'attempt_id': attempt_id,
+        'lease_id': lease_id,
+        'lease_expires_at': lease_exp.isoformat(),
+        'payload': {
+            'title': task.title,
+            'priority': task.priority.value if task.priority else None,
+            'tags': task.tags or [],
+            **content_payload,
+            # 平台权威字段放在展开之后，不被任务内容覆盖
+            'dod': task.dod or [],
+            # 任务级预算：Agent 执行前就知道「这次大概能花多少」。
+            # 与作用域预算（budgets 表）互补——那个决定停止派发，这个决定执行力度。
+            **({'budget': task_budget} if task_budget else {}),
+            **({'lease_env': lease_env} if lease_env else {}),
+        },
+        **({'upstream': upstream} if upstream else {}),
+    }
+
+
+def _build_task_budget(task):
+    """把任务预算编译成 daemon/Agent 可直接消费的结构（BUDGET_CONTROL_DESIGN §2.4）。
+
+    给出目标额度与**当前已用**（跨 attempt 累计：上次失败重试消耗也算，
+    否则 Agent 每次重试都以为从零开始，实际早已超支）。已用口径与
+    services.task_budget_service 一致：llm_call_metrics 聚合优先，
+    Agent 回报值兜底。
+
+    同时下发 v2 维度（cost/turns/min）、强制等级与引擎可用的硬闸清单，
+    daemon 据此决定「能不能真的拦住」。无预算时返回 None（不增加 payload 体积）。
+    """
+    from services.task_budget_compiler import budget_dict_for, compile_for_task
+
+    task_budget = budget_dict_for(task)
+    if not task_budget:
+        return None
+    policy = getattr(task, 'budget_policy', None) or {}
+    if not isinstance(policy, dict):
+        policy = {}
+
+    budget = {
+        'tokens': int(task_budget['tokens_max']) if task_budget.get('tokens_max') else None,
+        'time_seconds': int(task_budget['time_seconds_max']) if task_budget.get('time_seconds_max') else None,
+        'on_overrun': str(task_budget.get('on_overrun') or policy.get('on_overrun') or 'report'),
+    }
+    for key, api_key in (('cost_usd_max', 'cost_usd'),
+                         ('turns_max', 'turns'),
+                         ('tokens_min', 'tokens_min'),
+                         ('time_seconds_min', 'time_seconds_min')):
+        if task_budget.get(key):
+            budget[api_key] = task_budget[key]
+    if task_budget.get('on_underflow'):
+        budget['on_underflow'] = task_budget['on_underflow']
+    note = task_budget.get('note') or policy.get('note')
+    if note:
+        budget['note'] = str(note)[:500]
+
+    try:
+        compiled = compile_for_task(task)
+        budget['used'] = {
+            'tokens': compiled['used']['tokens'],
+            'seconds': compiled['used']['seconds'],
+            'cost_usd': compiled['used']['cost_usd'],
+            'turns': compiled['used']['turns'],
+        }
+        budget['remaining'] = compiled['remaining']
+        budget['overrun'] = compiled['overrun']
+        budget['underflow'] = compiled['underflow']
+        budget['enforcement'] = compiled['enforcement']
+        # 引擎可用的硬闸清单：daemon 据此决定追加哪些 CLI 参数/挂哪些 hook，
+        # 不具备时不假装能拦（§2.5 不允许静默降级）。
+        budget['enforcement_hints'] = {
+            'cli_max_turns': bool(budget.get('turns')),
+            'cli_max_budget_usd': bool(budget.get('cost_usd')),
+            'hook_token_gate': bool(budget.get('tokens')),
+            'hard_timeout': bool(budget.get('time_seconds')),
+        }
+    except Exception as exc:  # noqa: BLE001 - 用量聚合失败不阻断派发，Agent 拿目标额度也能干活
+        current_app.logger.warning(
+            "dispatch.task_budget_usage_failed task_id=%s error=%s",
+            getattr(task, 'id', None), exc)
+    return budget
+
+
+def _enrich_repo_dispatch(task, payload):
+    """绑定仓库的项目：给任务 payload 补工作分支名与仓库凭据。
+
+    凭据来源与平台侧建 PR 相同（services.github_client.resolve_token：
+    App installation → 绑定 token → GITHUB_TOKEN），因此 daemon 推上去的分支
+    平台一定能开 PR。没有绑定或解析失败的仓库任务保持原样（不阻断派发）。
+    """
+    payload = payload or {}
+    repo_dir_declared = payload.get('repo')
+    try:
+        from models import ProjectRepoBinding
+        project = getattr(task, 'project', None)
+        project_id = getattr(task, 'project_id', None)
+        if project_id is None or project is None:
+            return payload, {}
+        binding = ProjectRepoBinding.query.filter_by(project_id=project_id).first()
+        if not binding:
+            return payload, {}
+
+        # 只对声明了 repo 的任务补分支；未声明的任务不臆造仓库操作
+        if not isinstance(repo_dir_declared, dict):
+            return payload, {}
+
+        from services.github_client import resolve_token
+        token = resolve_token(binding)
+        if not token:
+            return payload, {}
+
+        repo_spec = dict(repo_dir_declared)
+        if not str(repo_spec.get('url') or '').strip():
+            repo_spec['url'] = f"https://github.com/{binding.repo_full_name}.git"
+        if not str(repo_spec.get('ref') or '').strip():
+            repo_spec['ref'] = binding.default_branch or 'main'
+        repo_spec.setdefault('credential_env', REPO_CREDENTIAL_ENV)
+        if not str(repo_spec.get('work_branch') or '').strip():
+            repo_spec['work_branch'] = f"todo4ai/task-{int(task.id)}"
+        payload = {**payload, 'repo': repo_spec}
+        return payload, {REPO_CREDENTIAL_ENV: token}
+    except Exception as e:
+        current_app.logger.warning(
+            "dispatch.repo_enrich_failed task_id=%s error=%s", getattr(task, 'id', None), e)
+        return payload, {}
+
+
+REPO_CREDENTIAL_ENV = 'TODO4AI_REPO_TOKEN'
+
+
 def _fetch_next_task(agent):
-    """返回 (task, blocked_skipped)：候选中因依赖未解除被跳过的任务数。"""
+    """返回 (task, blocked_skipped, placement_report)：候选中因依赖未解除被跳过的任务数。
+
+    跨机器放置门：任务 placement（region/labels/node_key）不满足本 Agent 绑定节点
+    的候选被跳过（见 services.execution_nodes），skip 原因是可观测的——空手而归的
+    Agent 能看到「有 N 个任务因为本机不在目标地域而没派给我」，而不是无理由空转。
+    """
+    from services.execution_nodes import node_placement_filter
+
     project_ids = _resolve_accessible_project_ids(agent)
     if project_ids == []:
-        return None, 0
+        return None, 0, {'blocked': 0, 'reasons': {}, 'agent_node': None}
 
     now = now_utc()
     filters = [
-        Task.owner_id == agent.workspace_id,
         Task.is_ai_task.is_(True),
         Task.status.in_([TaskStatus.TODO, TaskStatus.IN_PROGRESS, TaskStatus.REVIEW]),
+        or_(
+            Project.organization_id == agent.workspace_id,
+            # 兼容：项目未挂组织时，允许 owner_id 直接写组织 ID 的存量任务
+            and_(
+                Project.organization_id.is_(None),
+                Task.owner_id == agent.workspace_id,
+            ),
+        ),
     ]
     if project_ids is not None:
         filters.append(Task.project_id.in_(project_ids))
     # Newest tasks first so performance-test backfill does not starve real tasks
-    query = Task.query.filter(*filters).order_by(Task.id.desc())
+    query = (
+        Task.query.join(Project, Task.project_id == Project.id)
+        .filter(*filters)
+        .order_by(Task.id.desc())
+    )
 
     blocked_skipped = 0
-    for task in query.limit(30).all():
+    candidates = query.limit(30).all()
+    candidates, placement_report = node_placement_filter(candidates, agent)
+    if not candidates:
+        return None, 0, placement_report
+
+    for task in candidates:
         active_lease = AgentTaskLease.query.filter(
             AgentTaskLease.task_id == task.id,
             AgentTaskLease.active.is_(True),
             AgentTaskLease.expires_at > now,
         ).first()
+        # 任何未过期的活跃租约都视为「正在被某 Agent 执行」，跳过。
+        # 租约过期由下面的惰性清理兜底，届时任务重新进入候选。
         if active_lease:
+            continue
+        # 预算耗尽门：任务已超支且策略为 stop/ask 时不再派发——否则
+        # 「failed → REVIEW → 重新领走」会无限重派、每轮继续烧预算
+        # （LIVE 实测暴露：30 秒一轮重派了 6 次）。策略为 report 时仍可派。
+        if _task_budget_exhausted(task):
             continue
         if _unsatisfied_blocker_ids(task):
             blocked_skipped += 1
             continue
-        return task, blocked_skipped
+        return task, blocked_skipped, placement_report
 
-    return None, blocked_skipped
+    return None, blocked_skipped, placement_report
+
+
+def _task_budget_exhausted(task) -> bool:
+    """任务级预算是否已耗尽且不允许继续执行（stop/ask 策略）。
+
+    纯读编译结果；聚合失败时按「未耗尽」放行（派发主链路不能被预算查询拖垮）。
+    """
+    try:
+        from services.task_budget_compiler import budget_dict_for, compile_for_task
+        if not budget_dict_for(task):
+            return False
+        compiled = compile_for_task(task)
+        if not compiled.get('overrun'):
+            return False
+        return str(compiled.get('on_overrun') or 'report') in ('stop', 'ask')
+    except Exception:  # noqa: BLE001
+        return False
 
 
 @agent_runtime_pull_bp.route('/agent/tasks/pull', methods=['POST'])
@@ -326,7 +532,7 @@ def pull_tasks():
 
     # ── 预算门（P2.6）：agent/workspace 维度超限则停止派发并走审批队列 ──
     budget_block = None
-    next_task, blocked_skipped_total = _fetch_next_task(agent)
+    next_task, blocked_skipped_total, placement_report = _fetch_next_task(agent)
     if next_task:
         violations = check_budgets(
             workspace_id=int(agent.workspace_id),
@@ -362,7 +568,7 @@ def pull_tasks():
         if round_index == 0:
             task = next_task
         else:
-            task, skipped_blocked = _fetch_next_task(agent)
+            task, skipped_blocked, placement_report = _fetch_next_task(agent)
             blocked_skipped_total += skipped_blocked
         if not task:
             break
@@ -435,39 +641,7 @@ def pull_tasks():
         db.session.commit()
 
         # Parse task.content as JSON for AI payload, fallback to wrapping raw content
-        try:
-            content_payload = json.loads(task.content) if task.content else {}
-            if not isinstance(content_payload, dict):
-                content_payload = {"content": task.content}
-        except Exception:
-            content_payload = {"content": task.content}
-
-        # 依赖交接：上游（blocked_by）任务的 shared_context 随派发注入，
-        # 下游 Agent 无需显式拉取即可拿到上游产出（读取失败不阻断派发）
-        upstream = []
-        try:
-            from services.task_handoff import upstream_context_entries
-            upstream = upstream_context_entries(task)
-        except Exception:
-            upstream = []
-
-        items.append(
-            {
-                'task_id': task.id,
-                'attempt_id': attempt_id,
-                'lease_id': lease_id,
-                'lease_expires_at': lease_exp.isoformat(),
-                'payload': {
-                    'title': task.title,
-                    'priority': task.priority.value if task.priority else None,
-                    'tags': task.tags or [],
-                    **content_payload,
-                    # 平台权威字段放在展开之后，不被任务内容覆盖
-                    'dod': task.dod or [],
-                },
-                **({'upstream': upstream} if upstream else {}),
-            }
-        )
+        items.append(_build_pull_item(task, attempt_id, lease_id, lease_exp))
 
     response_data = {
         'agent_profile': _build_agent_profile(agent),
@@ -479,6 +653,16 @@ def pull_tasks():
         response_data['dependency_gate'] = {
             'blocked': True,
             'skipped_blocked': blocked_skipped_total,
+        }
+
+    # 放置门可观测性：跨机器任务因本 Agent 绑定节点不在目标地域/缺标签而被跳过。
+    # 只在该 Agent 确实错过了任务时下发，避免正常单机部署的响应膨胀。
+    if placement_report.get('blocked'):
+        response_data['placement_gate'] = {
+            'blocked': True,
+            'skipped': placement_report['blocked'],
+            'reasons': placement_report['reasons'],
+            'agent_node': placement_report.get('agent_node'),
         }
 
     return ApiResponse.success(
@@ -523,12 +707,27 @@ def renew_lease(task_id):
     if task_row is not None:
         cancel_requested = task_row.status == TaskStatus.CANCELLED
 
+    # 预算兜底通道（BUDGET_CONTROL_DESIGN §3.3）：超支且策略为 stop/ask 时随
+    # 续约下发信号。daemon 据此停子进程——不依赖 WS 在线，也不依赖 Agent 自觉。
+    budget_signal = None
+    if task_row is not None:
+        try:
+            from services.task_budget_enforcement import lease_signal
+            budget_signal = lease_signal(task_row)
+        except Exception as exc:  # noqa: BLE001 - 信号失败不影响续约
+            current_app.logger.warning(
+                "lease.budget_signal_failed task_id=%s error=%s", task_id, exc)
+
+    data = {
+        'lease_id': lease.lease_id,
+        'lease_expires_at': lease.expires_at.isoformat(),
+        'cancel_requested': cancel_requested,
+    }
+    if budget_signal:
+        data['budget_exceeded'] = budget_signal
+
     return ApiResponse.success(
-        {
-            'lease_id': lease.lease_id,
-            'lease_expires_at': lease.expires_at.isoformat(),
-            'cancel_requested': cancel_requested,
-        },
+        data,
         'Lease renewed successfully',
     ).to_response()
 

@@ -133,7 +133,7 @@ class TestVersionConsistency:
         checks = dc._check_version_consistency()
         files_check = checks[-1]
         assert "latest=22" in files_check['detail']
-        assert files_check['status'] == 'warning'  # 声明版本仍是 16
+        assert files_check['status'] == 'warning'  # 22 高于声明版本（提前提交的迁移）
         assert checks[0]['status'] == 'pass'
 
 
