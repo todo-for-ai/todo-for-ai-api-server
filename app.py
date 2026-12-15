@@ -237,6 +237,7 @@ def register_blueprints(app):
     from api.goals import goals_bp
     from api.budgets import budgets_bp
     from api.agent_budget_approval import budget_approval_bp
+    from api.llm_gateway import llm_gateway_bp
     from api.knowledge_curation import knowledge_curation_bp
     from api.insight_actions import insight_actions_bp
     from api.marketplace import marketplace_bp
@@ -319,6 +320,7 @@ def register_blueprints(app):
     app.register_blueprint(goals_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(budgets_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(budget_approval_bp, url_prefix='/todo-for-ai/api/v1')
+    app.register_blueprint(llm_gateway_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(knowledge_curation_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(insight_actions_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(marketplace_bp, url_prefix='/todo-for-ai/api/v1')

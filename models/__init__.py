@@ -23,6 +23,11 @@ from .task_label import TaskLabel, BUILTIN_TASK_LABELS
 from .context_rule import ContextRule
 from .task_history import TaskHistory, ActionType
 from .task_evidence import TaskEvidenceRecord
+from .execution_node import ExecutionNode, DEFAULT_OFFLINE_WINDOW_SECONDS
+from .federation import (
+    FederationSite, FederationPeer, FederationDelegation, FederationSignatureNonce,
+    FederationSiteStatus, FederationPeerStatus, FederationDelegationStatus,
+)
 from .project_repo import ProjectRepoBinding
 from .github_app import GitHubAppConfig
 from .budget import Budget
@@ -45,6 +50,7 @@ from .agent_soul_version import AgentSoulVersion
 from .agent_secret import AgentSecret
 from .agent_secret_share import AgentSecretShare
 from .agent_secret_grant import AgentSecretGrant
+from .llm_gateway_token import LlmGatewayToken
 from .secret_audit import SecretAuditLog, SecretAuditAction, SecretApprovalRequest
 from .agent_key import AgentKey
 from .agent_notification_receipt import AgentNotificationReceipt
@@ -138,6 +144,12 @@ from .conflicts import (
     ConflictStatus,
     ConflictResolutionStrategy,
 )
+from .personal_agent import (
+    PersonalAgentProfile,
+    PersonalAgentDelegation,
+    PersonalAgentMessage,
+    DelegationStatus,
+)
 from .project_member import ProjectRole  # noqa: F401  (兼容别名，见 project_member.py)
 
 __all__ = [
@@ -167,6 +179,8 @@ __all__ = [
     'ContextRule',
     'TaskHistory',
     'TaskEvidenceRecord',
+    'ExecutionNode',
+    'DEFAULT_OFFLINE_WINDOW_SECONDS',
     'ProjectRepoBinding',
     'GitHubAppConfig',
     'Budget',
@@ -193,6 +207,7 @@ __all__ = [
     'AgentSecret',
     'AgentSecretShare',
     'AgentSecretGrant',
+    'LlmGatewayToken',
     'SecretAuditLog',
     'SecretAuditAction',
     'SecretApprovalRequest',
@@ -281,6 +296,10 @@ __all__ = [
     'AgentExperience',
     'AgentReputation',
     'CrossProjectAgent',
+    'PersonalAgentProfile',
+    'PersonalAgentDelegation',
+    'PersonalAgentMessage',
+    'DelegationStatus',
     'AgentSandbox',
     'SandboxExecution',
     'SandboxViolation',
@@ -293,4 +312,11 @@ __all__ = [
     'ConflictSeverity',
     'ConflictStatus',
     'ConflictResolutionStrategy',
+    'FederationSite',
+    'FederationPeer',
+    'FederationDelegation',
+    'FederationSignatureNonce',
+    'FederationSiteStatus',
+    'FederationPeerStatus',
+    'FederationDelegationStatus',
 ]

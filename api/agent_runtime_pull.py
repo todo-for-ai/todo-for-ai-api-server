@@ -249,6 +249,12 @@ def _build_pull_item(task, attempt_id, lease_id, lease_exp):
 
     content_payload, lease_env = _enrich_repo_dispatch(task, content_payload)
     task_budget = _build_task_budget(task)
+    # metered 等级（§3.5.1）：网关启用时给本次 attempt 签发单任务凭据，并把
+    # ANTHROPIC_BASE_URL 指到平台网关。Agent 进程拿不到上游 key，流量必须过
+    # 平台才能被计量与切断——这是唯一真正「保证」的等级。
+    gateway_env, enforcement_hint = _attach_gateway_env(task, attempt_id)
+    if gateway_env:
+        lease_env = {**(lease_env or {}), **gateway_env}
 
     return {
         'task_id': task.id,
@@ -266,9 +272,69 @@ def _build_pull_item(task, attempt_id, lease_id, lease_exp):
             # 与作用域预算（budgets 表）互补——那个决定停止派发，这个决定执行力度。
             **({'budget': task_budget} if task_budget else {}),
             **({'lease_env': lease_env} if lease_env else {}),
+            **({'enforcement': enforcement_hint} if enforcement_hint else {}),
         },
         **({'upstream': upstream} if upstream else {}),
     }
+
+
+def _attach_gateway_env(task, attempt_id):
+    """网关启用且任务有预算时签发凭据并返回 env；否则返回空。
+
+    enforcement_hint 告诉 daemon 本次强制等级（metered / enforced），
+    与平台侧编译结果一致——不允许静默声称 metered。
+    """
+    from services import llm_gateway as gw
+
+    if not gw.enabled():
+        return {}, None
+    try:
+        from services.task_budget_compiler import budget_dict_for, budget_to_legacy_columns
+        budget = budget_dict_for(task)
+    except Exception:  # noqa: BLE001
+        budget = {}
+    if not budget:
+        return {}, None
+
+    try:
+        from models import LlmGatewayToken, db as _db
+        row, raw = LlmGatewayToken.issue(
+            workspace_id=int(task.project.organization_id),
+            task_id=int(task.id),
+            attempt_id=str(attempt_id or ''),
+            agent_id=None,
+            ttl_seconds=3600,
+        )
+        _db.session.add(row)
+        _db.session.commit()
+    except Exception as exc:  # noqa: BLE001 - 签发失败降级，不阻断派发
+        current_app.logger.warning(
+            'dispatch.gateway_token_issue_failed task_id=%s error=%s', task.id, exc)
+        return {}, 'enforced'
+
+    env = {
+        # daemon 的 cli_engines 会把 base_url / auth_token 透传给子进程
+        'ANTHROPIC_BASE_URL': _gateway_base_url(),
+        'ANTHROPIC_AUTH_TOKEN': raw,
+        # 原始上游 key 一律从子进程环境里剥掉（否则 Agent 可以绕过网关直连）
+        'ANTHROPIC_API_KEY': '',
+        'GATEWAY_TOKEN_ID': str(row.id),
+    }
+    return env, 'metered'
+
+
+def _gateway_base_url() -> str:
+    """平台网关对 Agent 的地址（与 daemon 的 API_BASE_URL 同源）。"""
+    import os
+    base = str(os.environ.get('LLM_GATEWAY_PUBLIC_BASE_URL') or '').strip()
+    if base:
+        return base.rstrip('/') + '/llm-gateway'
+    # 缺省用请求的 host，保证同机/反代场景都能用
+    try:
+        from flask import request as _req
+        return _req.host_url.rstrip('/') + '/todo-for-ai/api/v1/llm-gateway'
+    except Exception:  # noqa: BLE001
+        return '/todo-for-ai/api/v1/llm-gateway'
 
 
 def _build_task_budget(task):

@@ -25,7 +25,7 @@ from models import db
 logger = structlog.get_logger()
 
 # 代码侧声明的部署 schema 版本（对应 migrations/versions 最新编号）
-DEPLOY_SCHEMA_VERSION = 40
+DEPLOY_SCHEMA_VERSION = 41
 
 # 必需配置项：缺失 → error
 REQUIRED_ENV_KEYS = (
@@ -61,6 +61,7 @@ EXPECTED_SCHEMA: List[Dict[str, Any]] = [
     {'migration': '000038 task budget usage', 'table': 'tasks', 'columns': ['budget_used_tokens', 'budget_used_seconds']},
     {'migration': '000039 task budget v2', 'table': 'tasks', 'columns': ['budget', 'budget_enforcement', 'budget_used_cost_usd', 'budget_used_turns']},
     {'migration': '000040 llm metric turns', 'table': 'llm_call_metrics', 'columns': ['num_turns']},
+    {'migration': '000041 llm gateway tokens', 'table': 'llm_gateway_tokens', 'columns': ['token_hash', 'task_id', 'expires_at']},
 ]
 
 # 基础 schema 特征（更早功能，缺失即核心能力受损）
