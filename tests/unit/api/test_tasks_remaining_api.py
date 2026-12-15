@@ -385,6 +385,18 @@ class TestBatchRoutes:
                           headers=env["headers"],
                           json={}).status_code == 404
 
+    def test_put_task_without_field_change_does_not_500(self, env, client):
+        """重复 PUT 同值（含无实际变更的依赖搭接）不得因 status_change 未绑定而 500。"""
+        task = _mk_task(env["user"], env["project"])
+        url = f"{env['base']}/{task.id}"
+        assert client.put(url, headers=env["headers"],
+                          json={"title": task.title}).status_code == 200
+        assert client.put(url, headers=env["headers"],
+                          json={"status": task.status.value}).status_code == 200
+        # 仅含未知字段 → 无任何 changes，同样必须 200 而非 500
+        assert client.put(url, headers=env["headers"],
+                          json={"unknown_field": 1}).status_code == 200
+
 
 # ─────────────────────────── Agent 聊天 ───────────────────────────
 

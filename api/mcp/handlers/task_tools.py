@@ -59,6 +59,24 @@ def _task_status_value(task):
     return task.status.value if hasattr(task.status, 'value') else task.status
 
 
+def _attach_mcp_budget(task_dict, task):
+    """MCP 领任务即带预算视图（BUDGET_CONTROL_DESIGN §3.4 / G6）。
+
+    Claude Code 这类外部 Agent 通过 MCP 领任务时不可能再额外调一次预算工具；
+    不随列表下发，「预算控制」对外部 Agent 就是不可见的一段文字。
+    只有设置了预算的任务才计算，避免列表请求多打聚合查询。
+    """
+    from services.task_budget_compiler import budget_dict_for
+    if not (budget_dict_for(task) or task.token_budget or task.time_budget_seconds):
+        return task_dict
+    try:
+        from services.task_budget_service import get_task_budget_status
+        task_dict['budget_status'] = get_task_budget_status(task)
+    except Exception:  # noqa: BLE001 - 预算视图失败不阻断任务列表
+        pass
+    return task_dict
+
+
 def list_my_tasks(arguments):
     """列出与当前 token 用户相关的任务（外部 Agent 发现工作的入口）"""
     status_filter = arguments.get('status_filter') or ['todo', 'in_progress', 'review']
@@ -103,6 +121,7 @@ def list_my_tasks(arguments):
         task_dict = task.to_dict()
         project = Project.query.get(task.project_id)
         task_dict['project_name'] = project.name if project else None
+        task_dict = _attach_mcp_budget(task_dict, task)
         tasks_data.append(task_dict)
         if len(tasks_data) >= limit:
             break
@@ -160,6 +179,7 @@ def search_tasks(arguments):
         task_dict = task.to_dict()
         project = Project.query.get(task.project_id)
         task_dict['project_name'] = project.name if project else None
+        task_dict = _attach_mcp_budget(task_dict, task)
         tasks_data.append(task_dict)
         if len(tasks_data) >= limit:
             break
@@ -209,6 +229,20 @@ def update_task_status(arguments):
             }
 
     old_status = _task_status_value(task)
+
+    # 预算完成门（BUDGET_CONTROL_DESIGN §3.3 c）：外部 Agent 走 MCP 把任务标 done
+    # 时同样受约束——超支且策略 stop/ask 必须先 ack_task_overrun，否则返回
+    # requires_ack 交还给 Agent；策略 report 只写审批事件不阻断。
+    if status == 'done':
+        try:
+            from services.task_budget_enforcement import done_gate
+            budget_gate = done_gate(task)
+        except Exception:  # noqa: BLE001 - 门禁失败不阻断状态更新
+            budget_gate = None
+        if budget_gate and budget_gate.get('requires_ack'):
+            db.session.commit()
+            return dict(budget_gate, task_id=task.id, updated=False)
+
     task.status = TaskStatus(status)
     task.revision = int(task.revision or 1) + 1
 
@@ -311,152 +345,6 @@ def report_progress(arguments):
     }
 
 
-def request_approval(arguments):
-    """请求人类决策：写入审批队列（interaction_request），owner/admin 可批准或拒绝"""
-    task_id = arguments.get('task_id')
-    question = arguments.get('question')
-    interaction_type = arguments.get('interaction_type', 'human_approval')
-    sensitivity_level = arguments.get('sensitivity_level', 'medium')
-    options = arguments.get('options')
-
-    if not task_id:
-        return {'error': 'task_id is required'}
-    try:
-        task_id = validate_integer(task_id, 'task_id')
-    except ValueError as e:
-        return {'error': str(e)}
-
-    if not question or not str(question).strip():
-        return {'error': 'question is required'}
-    question = sanitize_input(str(question).strip())
-
-    interaction_type = sanitize_input(str(interaction_type or 'human_approval')) or 'human_approval'
-    if sensitivity_level not in ('low', 'medium', 'high', 'critical'):
-        return {'error': 'sensitivity_level must be one of: low, medium, high, critical'}
-    if options is not None:
-        if not isinstance(options, list) or not all(isinstance(opt, str) for opt in options):
-            return {'error': 'options must be an array of strings'}
-        options = [str(opt)[:200] for opt in options][:10]
-
-    task = Task.query.get(task_id)
-    if not task:
-        return {'error': f'Task with ID {task_id} not found'}
-
-    access_error = _task_access_error(task)
-    if access_error:
-        return access_error
-
-    project = Project.query.get(task.project_id)
-    workspace_id = project.organization_id if project else None
-    if not workspace_id:
-        return {'error': 'Task project is not attached to a workspace; approval queue unavailable'}
-
-    user = g.current_user
-    interaction_id = generate_id('intx')
-    event_time = now_utc()
-    risk_score = {'low': 5, 'medium': 15, 'high': 30, 'critical': 60}.get(sensitivity_level, 15)
-
-    payload = {
-        'interaction_id': interaction_id,
-        'interaction_type': interaction_type,
-        'source': 'mcp',
-        'source_user_id': user.id,
-        'source_user_name': user.username,
-        'target_agent_id': None,
-        'task_id': task.id,
-        'attempt_id': generate_id('ia'),
-        'description': question,
-        'options': options or [],
-        'contract': {},
-        'security_context': {'sensitivity_level': sensitivity_level},
-        'metadata': {'channel': 'mcp', 'api_token_name': getattr(g.api_token, 'name', None)},
-        'status': 'pending_approval',
-        'governance': {
-            'requires_approval': True,
-            'risk_tier': sensitivity_level,
-            'sensitivity_level': sensitivity_level,
-            'risk_score': risk_score,
-        },
-        'requested_at': event_time.isoformat(),
-    }
-
-    row = AgentTaskEvent(
-        task_id=task.id,
-        attempt_id=payload['attempt_id'],
-        agent_id=None,
-        workspace_id=workspace_id,
-        event_type='interaction_request',
-        seq=1,
-        event_timestamp=event_time,
-        payload=payload,
-        message=f"MCP approval request {interaction_id} by {user.username}",
-        created_by=f'user:{user.id}',
-    )
-    db.session.add(row)
-
-    from api.agent_common import write_agent_audit
-    write_agent_audit(
-        event_type='interaction.requested',
-        actor_type='user',
-        actor_id=user.id,
-        target_type='task',
-        target_id=task.id,
-        workspace_id=workspace_id,
-        payload={
-            'interaction_id': interaction_id,
-            'task_id': task.id,
-            'interaction_type': interaction_type,
-            'audit_source': 'mcp_request_approval',
-            'source': 'mcp',
-            'source_user_id': user.id,
-            'sensitivity_level': sensitivity_level,
-            'risk_tier': sensitivity_level,
-            'requires_approval': True,
-            'request_status': 'pending_approval',
-        },
-        risk_score=risk_score,
-    )
-    db.session.commit()
-
-    # 通知任务房间与任务创建者
-    try:
-        from api.user_websocket import push_to_task_room, push_to_user
-        push_to_task_room(task.id, 'approval_request', {
-            'task_id': task.id,
-            'interaction_id': interaction_id,
-            'interaction_type': interaction_type,
-            'source': 'mcp',
-            'source_user_name': user.username,
-            'risk_tier': sensitivity_level,
-            'sensitivity_level': sensitivity_level,
-        })
-        if task.created_by and ':' in str(task.created_by):
-            try:
-                owner_id = int(str(task.created_by).split(':')[-1])
-                if owner_id != user.id:
-                    push_to_user(owner_id, 'approval_request', {
-                        'task_id': task.id,
-                        'interaction_id': interaction_id,
-                        'interaction_type': interaction_type,
-                        'source_user_name': user.username,
-                    })
-            except (ValueError, TypeError):
-                pass
-    except Exception:
-        pass
-
-    return {
-        'interaction_id': interaction_id,
-        'task_id': task.id,
-        'status': 'pending_approval',
-        'question': question,
-        'requested_at': payload['requested_at'],
-        'workspace_id': workspace_id,
-        'next_step': 'Workspace owner/admin can approve or reject via POST /workspaces/<workspace_id>/tasks/'
-                     f'{task.id}/interactions/{interaction_id}/approval with {{"decision": "approved"|"rejected"}}',
-    }
-
-
 def get_project_tasks_by_name(arguments):
     """根据项目名称获取任务列表"""
     project_name = arguments.get('project_name')
@@ -493,6 +381,7 @@ def get_project_tasks_by_name(arguments):
     for task in tasks:
         task_dict = task.to_dict()
         task_dict['project_name'] = project.name
+        task_dict = _attach_mcp_budget(task_dict, task)
         tasks_data.append(task_dict)
 
     return {
@@ -534,6 +423,7 @@ def get_task_by_id(arguments):
     task_data = task.to_dict()
     task_data['project_name'] = project.name if project else None
     task_data['project_description'] = project.description if project else None
+    task_data = _attach_mcp_budget(task_data, task)
 
     # 获取项目级别的上下文规则并拼接到任务内容后
     if project:
@@ -705,6 +595,13 @@ def create_task(arguments):
             ).first()
 
         # 创建任务
+        # 任务级预算（软约束）：Agent 建任务时同样可以给「这次大概能花多少」。
+        # 复用服务端统一规范化，避免 MCP 入口与 REST 入口的校验口径分叉。
+        from ...tasks.task_work_routing import normalize_task_budget
+        budget_patch, budget_error = normalize_task_budget(arguments)
+        if budget_error:
+            return {'error': budget_error}
+
         task = Task(
             title=title,
             content=content,
@@ -716,6 +613,7 @@ def create_task(arguments):
             due_date=due_date_obj,
             is_ai_task=is_ai_task,
             creator_identifier=creator_identifier,
+            **budget_patch,
             created_at=datetime.utcnow(),
             updated_at=datetime.utcnow()
         )
@@ -756,7 +654,10 @@ def create_task(arguments):
             'created_at': task.created_at.isoformat(),
             'updated_at': task.updated_at.isoformat(),
             'tags': tags,
-            'related_files': related_files
+            'related_files': related_files,
+            'token_budget': task.token_budget,
+            'time_budget_seconds': task.time_budget_seconds,
+            'budget_policy': task.budget_policy or {}
         }
 
     except Exception as e:

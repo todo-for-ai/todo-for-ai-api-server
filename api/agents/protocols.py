@@ -14,14 +14,21 @@ from ._shared import (
     unified_auth_required,
     db,
     Agent,
+    ProjectMember,
     CollaborationProtocol,
     ProtocolMessage,
     ProtocolType,
     ProtocolStatus,
     AuditLog,
     get_request_args,
+    get_pagination_args,
     paginate_query,
     parse_enum,
+    AgentChannelMember,
+    AgentReputation,
+    Notification,
+    notify_sse,
+    validate_json_request,
 )
 
 @agents_bp.route("/protocols", methods=["GET"])
@@ -64,14 +71,8 @@ def list_protocols():
         )
 
     query = query.order_by(CollaborationProtocol.created_at.desc())
-    result = paginate_query(query, default_per_page=30)
-    protocols = [p.to_dict() for p in result.items]
-    return ApiResponse.success({
-        "items": protocols,
-        "total": result.total,
-        "page": result.page,
-        "per_page": result.per_page,
-    }).to_response()
+    page, per_page = get_pagination_args(default_per_page=30)
+    return ApiResponse.success(paginate_query(query, page, per_page)).to_response()
 
 
 @agents_bp.route("/protocols", methods=["POST"])

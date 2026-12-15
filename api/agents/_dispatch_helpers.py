@@ -6,6 +6,7 @@ Extracted from the former task_operations.py monolith to avoid circular
 imports once the task routes were split across multiple modules.
 """
 
+import json
 from datetime import datetime, timedelta
 
 from ._shared import (
@@ -233,6 +234,75 @@ def find_available_worker_agents(current_user, coordinator, candidate_agent_ids=
             continue
         available.append(agent)
     return available
+
+
+def _cap_alias_set(agent):
+    caps = set()
+    for cap in (agent.capabilities or []):
+        text = str(cap).strip().lower()
+        caps.add(text)
+        caps.add(text.replace('_', ' '))
+    return caps
+
+
+def explain_unmatched_task(task, reason, candidates, all_agents=None, all_matches=None):
+    """把「这个任务为什么没派出去」解释成人能看懂的原因。
+
+    preview / dispatch 的 unmatched 列表原先只给枚举（no_matching_agent /
+    agent_capacity_exhausted），调度者无从知道是「缺能力」还是「机器不在线」。
+    这里补三件事：
+    - required_gap：任务声明但**任何**候选都不具备的能力（真正的硬缺口）；
+    - top_missing：最佳候选仍缺的必需要求（差一点点就能派）；
+    - placement_blocked：任务放置约束（地域/标签/节点）挡住的 Agent 数。
+    """
+    placement = getattr(task, 'placement', None) or {}
+    placement_blocked = 0
+    try:
+        from services.execution_nodes import placement_fit
+        pool = all_agents or [c[0] for c in candidates]
+        for agent in pool:
+            if not placement_fit(task, agent).get('ok', True):
+                placement_blocked += 1
+    except Exception:  # noqa: BLE001 — 解释失败不影响派发结果
+        placement_blocked = 0
+
+    required = [str(r) for r in (getattr(task, 'required_capabilities', None) or [])]
+    # 「过滤后候选」在强制能力匹配时通常为空——那只是说明没人达标，
+    # 不代表任务没要求。必须用**全部候选的评分**判断真正的能力缺口，
+    # 否则解释会退化成一句笼统的「没有空闲 Agent」。
+    scoring = all_matches if all_matches is not None else candidates
+    top_missing = []
+    if candidates:
+        top_missing = list(candidates[0][1].get('missing_required') or [])
+    elif scoring:
+        # 没人达标时，取「缺得最少」的那份作为最接近的尝试
+        best = min(scoring, key=lambda m: len(m[1].get('missing_required') or []))
+        top_missing = list(best[1].get('missing_required') or [])
+    available_caps = set()
+    for agent, _match in scoring:
+        available_caps.update(_cap_alias_set(agent))
+    required_gap = [r for r in required if r.lower() not in available_caps]
+    if required and not required_gap and not candidates:
+        required_gap = required
+
+    hints = []
+    if required_gap:
+        hints.append(f"没有 Agent 具备必需能力：{', '.join(required_gap)}")
+    if placement_blocked:
+        hints.append(f"{placement_blocked} 个 Agent 因放置约束（{json.dumps(placement, ensure_ascii=False)}）不可用")
+    if reason == 'agent_capacity_exhausted':
+        hints.append('合适 Agent 本轮已各领一个任务，下轮可继续')
+    if not hints:
+        hints.append('没有空闲 Agent 或任务未满足领取条件')
+
+    return {
+        'reason': reason,
+        'candidate_count': len(candidates),
+        'required_gap': required_gap,
+        'top_missing': top_missing,
+        'placement_blocked': placement_blocked,
+        'hints': hints,
+    }
 
 
 def serialize_dispatch_candidate(worker, match, match_capabilities=True):

@@ -410,7 +410,7 @@ class TestFetchNextTask:
         agent = SimpleNamespace(allowed_project_ids=[], workspace_id=runtime_ctx["org"].id)
         # 空列表 falsy → 无项目限制语义（与 None 一致）
         assert _resolve_accessible_project_ids(agent) is None
-        assert _fetch_next_task(agent) == (None, 0)
+        assert _fetch_next_task(agent)[:2] == (None, 0)
 
     def test_allowed_ids_filter(self, runtime_ctx):
         from api.agent_runtime_pull import (
@@ -420,14 +420,14 @@ class TestFetchNextTask:
                                 workspace_id=runtime_ctx["org"].id)
         assert _resolve_accessible_project_ids(agent) is not None
         _make_task_in(runtime_ctx)
-        task, blocked_skipped = _fetch_next_task(agent)
+        task, blocked_skipped, _ = _fetch_next_task(agent)
         assert task is not None
         assert blocked_skipped == 0
 
     def test_no_tasks_returns_none(self, runtime_ctx):
         from api.agent_runtime_pull import _fetch_next_task
         agent = SimpleNamespace(allowed_project_ids=None, workspace_id=runtime_ctx["org"].id)
-        assert _fetch_next_task(agent) == (None, 0)
+        assert _fetch_next_task(agent)[:2] == (None, 0)
 
     def test_active_lease_skips_task(self, runtime_ctx):
         from models import AgentTaskLease, db
@@ -441,7 +441,53 @@ class TestFetchNextTask:
             active=True, created_by="test",
         ))
         db.session.commit()
-        assert _fetch_next_task(agent) == (None, 0)
+        assert _fetch_next_task(agent)[:2] == (None, 0)
+
+    def test_picks_task_owned_by_user_in_workspace_project(self, runtime_ctx):
+        """真实路径：Task.owner_id 是用户 ID（API/MCP/工作流都这么建），
+        能否被工作区 Agent 领到必须由项目 organization_id 判定，而不是
+        owner_id == workspace_id 的偶然相等。"""
+        from models import Project, db
+        from api.agent_runtime_pull import _fetch_next_task
+        project = db.session.get(Project, runtime_ctx["project"].id)
+        project.organization_id = runtime_ctx["org"].id
+        task = _make_task_in(runtime_ctx, title="user-owned ai task")
+        task.owner_id = runtime_ctx["user"].id
+        task.creator_id = runtime_ctx["user"].id
+        db.session.commit()
+
+        agent = SimpleNamespace(allowed_project_ids=None, workspace_id=runtime_ctx["org"].id)
+        picked, blocked, _ = _fetch_next_task(agent)
+        assert picked is not None and picked.id == task.id
+        assert blocked == 0
+
+    def test_workspace_isolation_by_project_org(self, runtime_ctx):
+        """别的组织的项目里的 AI 任务不能被本工作区 Agent 领走。"""
+        from models import Organization, Project, db
+        from api.agent_runtime_pull import _fetch_next_task
+
+        other_org = Organization(
+            name=f"o2_{uuid.uuid4().hex[:6]}", slug=f"o2_{uuid.uuid4().hex[:6]}",
+            owner_id=runtime_ctx["user"].id,
+        )
+        db.session.add(other_org)
+        db.session.flush()
+        foreign_project = Project(
+            name=f"p2_{uuid.uuid4().hex[:6]}", owner_id=runtime_ctx["user"].id,
+            organization_id=other_org.id,
+        )
+        db.session.add(foreign_project)
+        db.session.flush()
+        foreign_task = Task(
+            title="foreign ai task", content='{"prompt":"x"}',
+            project_id=foreign_project.id, owner_id=runtime_ctx["user"].id,
+            is_ai_task=True, status=TaskStatus.TODO,
+        )
+        db.session.add(foreign_task)
+        db.session.commit()
+
+        agent = SimpleNamespace(allowed_project_ids=None, workspace_id=runtime_ctx["org"].id)
+        assert _fetch_next_task(agent)[:2] == (None, 0)
 
 
 # ── renew / release 租约矩阵 ─────────────────────────────────────────

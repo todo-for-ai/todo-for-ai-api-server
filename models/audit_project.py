@@ -56,9 +56,26 @@ class AuditLog(BaseModel):
         return result
 
     @classmethod
-    def record(cls, action, resource_type, resource_id, actor_type="system",
+    def record(cls, action, resource_type=None, resource_id=None, actor_type="system",
                actor_user_id=None, actor_agent_id=None, project_id=None,
-               detail=None, ip_address=None):
+               detail=None, ip_address=None, **kwargs):
+        # 兼容旧调用签名：target_type/target_id/user_id/details 是若干模块
+        # 历史上用过的字段名（与当前 resource_type/resource_id/actor_user_id/detail
+        # 语义相同）。此前这些调用一执行就 TypeError 500；这里做一次诚实映射，
+        # 并忽略其余未知键（如 ip 相关的拼接键）。
+        legacy_type = kwargs.pop('target_type', None)
+        legacy_id = kwargs.pop('target_id', None)
+        legacy_user = kwargs.pop('user_id', None)
+        legacy_detail = kwargs.pop('details', None)
+        if legacy_type is not None and resource_type in (None, ''):
+            resource_type = legacy_type
+        if legacy_id is not None and resource_id is None:
+            resource_id = legacy_id
+        if legacy_user is not None and actor_user_id is None:
+            actor_user_id = legacy_user
+        if legacy_detail is not None and detail is None:
+            detail = legacy_detail
+
         """Create and add an audit log entry (not yet committed)."""
         entry = cls(
             actor_type=actor_type,

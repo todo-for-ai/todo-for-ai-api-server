@@ -181,6 +181,7 @@ def create_agent(workspace_id):
     agent = Agent(
         workspace_id=workspace_id,
         creator_user_id=user.id,
+        owner_id=user.id,
         name=name,
         description=data.get('description', ''),
         display_name=data.get('display_name', ''),

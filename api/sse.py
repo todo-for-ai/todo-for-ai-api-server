@@ -93,6 +93,10 @@ def collaboration_stream():
     """
     current_user = get_current_user()
     user_id = current_user.id
+    try:
+        last_event_id = int(request.args.get("last_event_id") or 0) or None
+    except (TypeError, ValueError):
+        last_event_id = None
 
     # No seeding — the client already has the since_id polling fallback
     # for catching up on missed events.  SSE is purely for real-time push.

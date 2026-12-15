@@ -11,7 +11,7 @@ Agent 记忆模型（多维度作用域 + 租户硬隔离）
 
 import enum
 
-from sqlalchemy import Column, String, Integer, Text, DateTime, JSON, ForeignKey, Index
+from sqlalchemy import Column, String, Integer, BigInteger, Text, DateTime, JSON, ForeignKey, Index
 from sqlalchemy.orm import relationship
 
 from .base import BaseModel
@@ -68,7 +68,9 @@ class AgentMemory(BaseModel):
     # ── 来源与生命周期 ──
     source_type = Column(String(50), default='manual',
                          comment='来源：manual/loop_done/loop_blocked/loop_review/human')
-    source_task_id = Column(Integer, ForeignKey('tasks.id'), nullable=True)
+    # tasks.id 是 BIGINT（大表扩容），外键列类型必须同宽，否则 MySQL 建表报 3780
+    source_task_id = Column(BigInteger().with_variant(Integer, 'sqlite'),
+                            ForeignKey('tasks.id'), nullable=True)
     agent_id = Column(Integer, ForeignKey('agents.id'), nullable=True, index=True,
                       comment='作者 Agent（用户/系统写入时可为空）')
     confidence = Column(Integer, default=70,

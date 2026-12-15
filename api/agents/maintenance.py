@@ -43,7 +43,19 @@ from ._shared import (
     ACTIVE_ASSIGNMENT_STATES,
     LEASED_EXECUTION_STATES,
     HUMAN_BLOCKING_ASSIGNMENT_STATES,
+    AgentConflict,
+    ConflictSeverity,
+    ConflictStatus,
+    SandboxExecutionStatus,
+    SandboxViolationType,
+    StepStatus,
+    WorkflowStep,
 )
+from ._workflow_helpers import _advance_workflow, _maybe_finish_sandboxed_execution
+from .conflicts import _AUTO_SAFE_STRATEGIES, _detect_assignment_stale, _detect_duplicate_claims, _detect_protocol_deadlock
+from .dashboard import _compute_next_fire
+from .workflow.conditions import _apply_runtime_overrides
+from models.agent_core import AGENT_OFFLINE_AFTER_SECONDS
 
 @agents_bp.route("/maintenance/escalate-overdue", methods=["POST"])
 @unified_auth_required
@@ -582,6 +594,7 @@ def _run_orchestration(user, actor_type="human"):
         "conflicts_detected": 0,
         "conflicts_auto_resolved": 0,
         "conflicts_skipped": 0,
+        "federation_delegations_timed_out": 0,
         "errors": [],
     }
 
@@ -761,6 +774,17 @@ def _run_orchestration(user, actor_type="human"):
     except Exception as e:
         db.session.rollback()
         report["errors"].append(f"conflicts: {str(e)}")
+
+    # --- Stage 5: 站点联邦（跨机器协作）过期委托判超时 ---
+    # 跨站任务发给对端后，若领取窗口内没收到结果回调，标记 TIMEOUT 让发起方
+    # 的本地任务回到 REVIEW/可见状态，而不是永远悬在「已派出」。
+    try:
+        from services.federation import sweep_timeouts
+        report["federation_delegations_timed_out"] = sweep_timeouts()
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        report["errors"].append(f"federation: {str(e)}")
 
     flush_sse_notifications()
     duration = (datetime.utcnow() - start).total_seconds()

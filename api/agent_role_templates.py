@@ -375,6 +375,7 @@ def instantiate_template(workspace_id, template_id):
     agent = Agent(
         workspace_id=workspace_id,
         creator_user_id=user.id,
+        owner_id=user.id,
         name=data['name'],
         display_name=data.get('display_name') or template.display_name,
         description=data.get('description') or template.description,

@@ -23,42 +23,28 @@ from ..base import ApiResponse, paginate_query, paginate_query_fast, validate_js
 from core.auth import unified_auth_required, get_current_user
 from ..agent_trigger_engine import emit_task_event
 from ..notification_service import create_task_notifications, enqueue_pending_deliveries_for_events
+from .task_work_routing import (  # noqa: E402
+    TASK_ROUTING_OPTIONAL_FIELDS,
+    apply_routing_fields_on_create,
+    apply_routing_fields_on_update,
+    validate_dod_payload,
+)
 from api.organizations.events import record_organization_event
 from api.user_websocket import notify_task_graph_changed
 
 from . import tasks_bp
 from .shared import (
     _ensure_labels_for_tags,
+    attach_budget_status,
     _invalidate_project_users,
     _normalize_participants,
     _normalize_tags,
     _tasks_cache_get,
     _tasks_cache_set,
+    _user_display_name,
 )
 
 
-def _user_display_name(user):
-    if not user:
-        return None
-    return user.full_name or user.nickname or user.username or user.email or str(user.id)
-
-
-def _validate_dod_payload(dod):
-    """校验 DoD 载荷：[{type, value}]；type 必须属于 TaskEvidenceRecord.TYPES。返回 (normalized, error)。"""
-    if not isinstance(dod, list):
-        return None, "dod must be an array of {type, value} objects"
-    normalized = []
-    for item in dod:
-        if not isinstance(item, dict):
-            return None, "each dod item must be an object"
-        dod_type = str(item.get('type') or '').strip().lower()
-        if dod_type not in TaskEvidenceRecord.TYPES:
-            return None, f"invalid dod type: {dod_type!r} (allowed: {', '.join(TaskEvidenceRecord.TYPES)})"
-        normalized.append({
-            'type': dod_type,
-            'value': str(item.get('value') or item.get('description') or '')[:500],
-        })
-    return normalized, None
 
 
 def _build_accessible_tasks_query(user_id: int):
@@ -216,7 +202,10 @@ def create_task():
             optional_fields=[
                 'title', 'content', 'status', 'priority',
                 'due_date', 'tags', 'labels', 'is_ai_task',
-                'assignees', 'mentions', 'dod'
+                'assignees', 'mentions', 'dod',
+                # 跨机器 / 能力路由：此前不在白名单，前端与 API 传了会被静默丢弃，
+                # 导致「创建时选的能力要求」实际从未生效。
+                *TASK_ROUTING_OPTIONAL_FIELDS
             ]
         )
 
@@ -225,7 +214,7 @@ def create_task():
 
         dod_normalized = None
         if 'dod' in data:
-            dod_normalized, dod_error = _validate_dod_payload(data['dod'])
+            dod_normalized, dod_error = validate_dod_payload(data['dod'])
             if dod_error:
                 return ApiResponse.error(dod_error, 400).to_response()
 
@@ -278,6 +267,11 @@ def create_task():
                 # 如果都没有，生成默认标题
                 title = f"新任务 - {datetime.now().strftime('%Y-%m-%d %H:%M')}"
 
+        # 能力要求与放置约束：结构不合法直接拒绝，避免脏数据进入派发
+        routing_fields, routing_error = apply_routing_fields_on_create(data)
+        if routing_error:
+            return ApiResponse.error(routing_error, 400).to_response()
+
         incoming_tags = data.get('labels', data.get('tags', []))
         normalized_tags = _normalize_tags(incoming_tags)
         normalized_assignees = _normalize_participants(data.get('assignees'))
@@ -299,6 +293,7 @@ def create_task():
             revision=1,
             is_ai_task=data.get('is_ai_task', False),
             dod=dod_normalized,
+            **routing_fields,
             creator_id=current_user.id,  # 设置创建者ID
             created_by=current_user.email  # 设置创建者邮箱
         )
@@ -454,8 +449,10 @@ def get_task(task_id):
         if not current_user.can_access_project(task.project):
             return ApiResponse.error("Access denied", 403, error_details={"code": "PERMISSION_DENIED"}).to_response()
 
+        payload = attach_budget_status(
+            task.to_dict(include_project=True, include_stats=True), task)
         return ApiResponse.success(
-            task.to_dict(include_project=True, include_stats=True),
+            payload,
             "Task retrieved successfully"
         ).to_response()
 
@@ -483,7 +480,8 @@ def update_task(task_id):
             optional_fields=[
                 'title', 'content', 'status', 'priority',
                 'due_date', 'completion_rate', 'tags', 'labels',
-                'assignees', 'mentions', 'expected_revision', 'dod'
+                'assignees', 'mentions', 'expected_revision', 'dod',
+                *TASK_ROUTING_OPTIONAL_FIELDS
             ]
         )
         
@@ -506,9 +504,8 @@ def update_task(task_id):
                         "expected_revision": expected_revision,
                     }
                 ).to_response()
-        
-        # 记录变更
         changes = []
+        status_change = None  # 仅在下方 `if changes:` 内赋值，块外读取需默认值
         queued_notification_event_ids = []
         previous_assignees = list(task.assignees or [])
         previous_mentions = list(task.mentions or [])
@@ -524,9 +521,14 @@ def update_task(task_id):
             except ValueError:
                 return ApiResponse.error("Invalid due_date format. Use ISO format.", 400).to_response()
         
+        # 能力要求 / 放置约束变更（派发依据，必须可增量更新）
+        routing_error = apply_routing_fields_on_update(task, data, changes)
+        if routing_error:
+            return ApiResponse.error(routing_error, 400).to_response()
+
         # 处理 DoD 变更（验证门）
         if 'dod' in data:
-            dod_normalized, dod_error = _validate_dod_payload(data['dod'])
+            dod_normalized, dod_error = validate_dod_payload(data['dod'])
             if dod_error:
                 return ApiResponse.error(dod_error, 400).to_response()
             old_dod = task.dod
@@ -833,67 +835,3 @@ def delete_task(task_id):
     except Exception as e:
         db.session.rollback()
         return ApiResponse.error(f"Failed to delete task: {str(e)}", 500).to_response()
-
-
-@tasks_bp.route('/<int:task_id>/history', methods=['GET'])
-@unified_auth_required
-def get_task_history(task_id):
-    """获取任务历史记录"""
-    try:
-        current_user = get_current_user()
-
-        # 验证任务是否存在
-        task = Task.query.get(task_id)
-        if not task:
-            return ApiResponse.error("Task not found", 404, error_details={"code": "TASK_NOT_FOUND"}).to_response()
-
-        # 权限检查 - 只能访问自己项目中的任务历史
-        if not current_user.can_access_project(task.project):
-            return ApiResponse.error("Access denied", 403, error_details={"code": "PERMISSION_DENIED"}).to_response()
-
-        # 获取任务历史记录
-        history_records = TaskHistory.get_task_history(task_id, limit=100)  # 限制返回最近100条记录
-
-        result = [record.to_dict() for record in history_records]
-
-        return ApiResponse.success(
-            result,
-            f"Task history retrieved successfully ({len(result)} records)"
-        ).to_response()
-
-    except Exception as e:
-        return ApiResponse.error(f"Failed to retrieve task history: {str(e)}", 500).to_response()
-
-
-@tasks_bp.route('/<int:task_id>/evidence', methods=['GET'])
-@unified_auth_required
-def list_task_evidence(task_id):
-    """获取任务的验证证据（DoD Evidence）与完成标准"""
-    try:
-        current_user = get_current_user()
-
-        task = Task.query.get(task_id)
-        if not task:
-            return ApiResponse.error("Task not found", 404, error_details={"code": "TASK_NOT_FOUND"}).to_response()
-
-        if not current_user.can_access_project(task.project):
-            return ApiResponse.error("Access denied", 403, error_details={"code": "PERMISSION_DENIED"}).to_response()
-
-        items = (
-            TaskEvidenceRecord.query
-            .filter_by(task_id=task_id)
-            .order_by(TaskEvidenceRecord.id.desc())
-            .limit(100)
-            .all()
-        )
-
-        return ApiResponse.success(
-            {
-                'dod': task.dod or [],
-                'evidence': [item.to_dict() for item in items],
-            },
-            'Task evidence retrieved successfully'
-        ).to_response()
-
-    except Exception as e:
-        return ApiResponse.error(f"Failed to retrieve task evidence: {str(e)}", 500).to_response()

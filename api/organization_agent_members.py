@@ -73,6 +73,7 @@ def create_organization_agent(organization_id):
     agent = Agent(
         workspace_id=organization_id,
         creator_user_id=current_user.id,
+        owner_id=current_user.id,
         name=data['name'].strip(),
         description=data.get('description', ''),
         capability_tags=data.get('capability_tags') or [],

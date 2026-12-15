@@ -200,3 +200,58 @@ class TestRepairTaskCarriesOriginalBrief:
         assert "PARENT-BRIEF-MARKER" in (repair.content or "")
         assert "原始任务描述" in (repair.content or "")
         _cleanup_experiences(db_session)
+
+
+class TestCommitResultShapeTolerance:
+    """commit 的 result 契约需容忍 SDK/第三方 handler 的任意 dict 或字符串。"""
+
+    def _commit_with_result(self, client, db_session, ctx, task, result):
+        from datetime import datetime, timedelta
+
+        from models import AgentTaskAttempt, AgentTaskAttemptState, AgentTaskLease
+
+        attempt_id = f"att_{uuid.uuid4().hex[:8]}"
+        lease_id = f"lea_{uuid.uuid4().hex[:8]}"
+        now = datetime.utcnow()
+        db_session.add(AgentTaskAttempt(
+            attempt_id=attempt_id, task_id=task.id, agent_id=ctx["agent"].id,
+            workspace_id=ctx["org"].id, state=AgentTaskAttemptState.ACTIVE,
+            lease_id=lease_id, started_at=now, created_by="test",
+        ))
+        db_session.add(AgentTaskLease(
+            lease_id=lease_id, task_id=task.id, attempt_id=attempt_id,
+            agent_id=ctx["agent"].id, workspace_id=ctx["org"].id,
+            expires_at=now + timedelta(minutes=10), active=True, version=1, created_by="test",
+        ))
+        db_session.commit()
+        return client.post(
+            f"{BASE_URL}/agent/tasks/{task.id}/commit",
+            json={"attempt_id": attempt_id, "lease_id": lease_id,
+                  "status": "succeeded", "result": result},
+            headers={**ctx["runtime_headers"], "Idempotency-Key": attempt_id},
+        )
+
+    def test_arbitrary_dict_result_is_written_to_content(self, client, db_session,
+                                                         user_factory, organization_factory,
+                                                         agent_factory, project_factory, task_factory):
+        ctx = _make_runtime_world(client, db_session, user_factory, organization_factory,
+                                  agent_factory, project_factory, task_factory)
+        task = _mk_task(task_factory, ctx["project"], ctx["org"], "sdk-result")
+        resp = self._commit_with_result(client, db_session, ctx, task, {"answer": "echo: hello"})
+        assert resp.status_code == 200, resp.get_json()
+        db_session.expire_all()
+        task = db_session.get(type(task), task.id)
+        assert task.status.value == "done"
+        assert "echo: hello" in (task.content or "")
+
+    def test_string_result_is_written_to_content(self, client, db_session,
+                                                 user_factory, organization_factory,
+                                                 agent_factory, project_factory, task_factory):
+        ctx = _make_runtime_world(client, db_session, user_factory, organization_factory,
+                                  agent_factory, project_factory, task_factory)
+        task = _mk_task(task_factory, ctx["project"], ctx["org"], "str-result")
+        resp = self._commit_with_result(client, db_session, ctx, task, "plain text answer")
+        assert resp.status_code == 200, resp.get_json()
+        db_session.expire_all()
+        task = db_session.get(type(task), task.id)
+        assert "plain text answer" in (task.content or "")

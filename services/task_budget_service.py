@@ -105,12 +105,21 @@ def attempts_seconds(task_id: int, now: Optional[datetime] = None) -> int:
     才以 now 截止。一个状态仍是 ACTIVE、但 started_at 远早于当前且没有心跳/
     租约支撑的陈旧行（进程崩溃/daemon 重启遗留），如果按 now 计算，会把
     「从未执行」的时间算进预算，导致任务几分钟就被判超支并被反复重派。
-    判定方式：只对「开始时间在最近一次活跃租约覆盖窗口内」的未结束 attempt
-    计实时值；其余未结束行按 0 计（宁少不多，平台兜底不能制造假超支）。
+    判定方式：**逐 attempt 看它自己的 lease_id 是否仍是未过期活跃租约**。
+    不能用「任务级只要有任意活跃租约」来判定——LIVE 实测（2026-12-16）踩到：
+    被预算完成门 409 拒绝的提交、daemon 重连/崩溃遗留的未结束 attempt 会一直
+    挂着（ended_at 永远为空）；下一个 attempt 的租约一出现，这些历史行就全部
+    按 now 计时，几十秒内把任务判成「时长超支」，然后
+    failed → REVIEW → 重派 → 又超支 → 无限循环（每轮 5s，实测 83 个 attempt）。
+    其余未结束行按 0 计（宁少不多，平台兜底不能制造假超支）。
     """
     now = now or datetime.utcnow()
     rows = (
-        db.session.query(AgentTaskAttempt.started_at, AgentTaskAttempt.ended_at)
+        db.session.query(
+            AgentTaskAttempt.lease_id,
+            AgentTaskAttempt.started_at,
+            AgentTaskAttempt.ended_at,
+        )
         .filter(
             AgentTaskAttempt.task_id == task_id,
             AgentTaskAttempt.started_at.isnot(None),
@@ -118,21 +127,23 @@ def attempts_seconds(task_id: int, now: Optional[datetime] = None) -> int:
         .limit(200)
         .all()
     )
-    # 该任务当前是否有未过期活跃租约；有才认为「开着的 attempt 真的在跑」
-    live_lease = (
-        db.session.query(func.count(AgentTaskLease.id))
-        .filter(
-            AgentTaskLease.task_id == task_id,
-            AgentTaskLease.active.is_(True),
-            AgentTaskLease.expires_at > now,
+    # 只有「租约仍然活跃且未过期」的 attempt 才算还在跑
+    live_leases = {
+        lease_id for (lease_id,) in (
+            db.session.query(AgentTaskLease.lease_id)
+            .filter(
+                AgentTaskLease.task_id == task_id,
+                AgentTaskLease.active.is_(True),
+                AgentTaskLease.expires_at > now,
+            )
+            .all()
         )
-        .scalar()
-    )
+    }
     total = 0.0
-    for started_at, ended_at in rows:
+    for lease_id, started_at, ended_at in rows:
         if ended_at is None:
-            # 未结束：仅当有活跃租约时按 now 截止，否则视为陈旧行不计时
-            if not live_lease:
+            # 未结束：仅当这个 attempt 自己的租约仍活跃时按 now 截止
+            if lease_id not in live_leases:
                 continue
             end = now
         else:

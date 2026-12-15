@@ -68,13 +68,20 @@ def pick_executor(loop, step: dict) -> Agent:
 
     岗位匹配到多个执行者时选当前活跃租约最少的一个（负载均衡），
     让编排拆分出的步骤真正摊到多个 Agent 上并行干活。
+
+    在线感知（自主持续性关键）：优先返回**在线**执行者。若岗位要求的候选
+    全不在线、且绑定 Agent 也不在线，返回 None —— 调用方据此进入「等待
+    执行者」而不是建一个没人领的任务、让循环空转到看门狗判死。
     """
     from services.workspace_runtime_policy import agent_active_lease_count
+    from services.agent_presence import is_agent_usable as _usable
 
     wanted = (step.get('role') or '').strip()
     if wanted:
         best_key, best = None, None
         for cand in executor_pool(loop):
+            if not _usable(cand):
+                continue
             template = cand.role_template
             if not template:
                 continue
@@ -87,7 +94,8 @@ def pick_executor(loop, step: dict) -> Agent:
                 best_key, best = key, cand
         if best is not None:
             return best
-    return loop.agent
+    # 退回绑定 Agent：只有它在线才退回，否则交给调用方等待
+    return loop.agent if _usable(loop.agent) else None
 
 
 def create_round_task(loop, step: dict, executor: Agent = None) -> Task:

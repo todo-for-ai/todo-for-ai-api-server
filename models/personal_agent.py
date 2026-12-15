@@ -1,0 +1,232 @@
+"""Personal Agent（个人代理）模型。
+
+平台为每个用户提供一个 Personal Agent：它是 owner 的私人执行体，
+持有个人人格与偏好记忆，可代表 owner 与其他用户的 Personal Agent
+协作（私信、任务委托）。
+
+设计取舍：
+- Agent 本体复用 ``agents`` 表（owner_id / kind=assistant / soul / 能力），
+  本表只存 personal 专属元数据，避免出现两套 Agent 身份；
+- 委托单独建表记录「谁把哪个任务委托给了谁的 Personal Agent」以及
+  接受/拒绝轨迹，接受时才创建 assignment（显式同意，不默认抢单）。
+"""
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    JSON,
+    String,
+    Text,
+)
+from sqlalchemy.orm import relationship
+
+from .base import BaseModel
+
+
+class DelegationStatus:
+    """Personal Agent 任务委托状态。"""
+
+    PENDING = 'pending'
+    ACCEPTED = 'accepted'
+    DECLINED = 'declined'
+    CANCELLED = 'cancelled'
+
+    ALL = (PENDING, ACCEPTED, DECLINED, CANCELLED)
+
+
+class PersonalAgentMessage(BaseModel):
+    """两个 Personal Agent 之间的一条私信（持久化收件箱）。
+
+    与 Notification 的区别：Notification 是面向人的提醒，本表是
+    Agent 间对话的长期记录，支持未读状态、按对端过滤与分页回溯。
+    """
+
+    __tablename__ = 'personal_agent_messages'
+    __table_args__ = (
+        Index('ix_personal_agent_messages_to_read', 'to_user_id', 'read_at'),
+        Index('ix_personal_agent_messages_pair',
+              'from_user_id', 'to_user_id', 'id'),
+    )
+
+    from_user_id = Column(
+        Integer, ForeignKey('users.id'), nullable=False, index=True,
+        comment='发送方用户',
+    )
+    from_agent_id = Column(
+        Integer, ForeignKey('agents.id'), nullable=False, index=True,
+        comment='发送方 Personal Agent',
+    )
+    to_user_id = Column(
+        Integer, ForeignKey('users.id'), nullable=False, index=True,
+        comment='接收方用户',
+    )
+    to_agent_id = Column(
+        Integer, ForeignKey('agents.id'), nullable=False, index=True,
+        comment='接收方 Personal Agent',
+    )
+    task_id = Column(
+        BigInteger, ForeignKey('tasks.id'), nullable=True, index=True,
+        comment='可选：消息关联的任务',
+    )
+    content = Column(Text, nullable=False, comment='消息正文')
+    payload = Column(JSON, nullable=True, comment='附加元数据')
+    read_at = Column(DateTime, nullable=True, comment='接收方已读时间；空为未读')
+
+    from_user = relationship('User', foreign_keys=[from_user_id])
+    from_agent = relationship('Agent', foreign_keys=[from_agent_id])
+    to_user = relationship('User', foreign_keys=[to_user_id])
+    to_agent = relationship('Agent', foreign_keys=[to_agent_id])
+    task = relationship('Task', foreign_keys=[task_id])
+
+    def to_dict(self, viewer_user_id=None, include_task=True):
+        data = super().to_dict()
+        data['unread'] = self.read_at is None
+        if viewer_user_id is not None:
+            data['direction'] = (
+                'outgoing' if int(viewer_user_id) == int(self.from_user_id)
+                else 'incoming'
+            )
+        data['from_agent_name'] = self.from_agent.name if self.from_agent else None
+        data['to_agent_name'] = self.to_agent.name if self.to_agent else None
+        if include_task and self.task:
+            data['task'] = {
+                'id': self.task.id,
+                'title': self.task.title,
+                'status': self.task.status.value
+                if hasattr(self.task.status, 'value') else self.task.status,
+            }
+        return data
+
+
+class PersonalAgentProfile(BaseModel):
+    """用户 Personal Agent 的绑定与个性化配置。"""
+
+    __tablename__ = 'personal_agent_profiles'
+
+    user_id = Column(
+        Integer, ForeignKey('users.id'), nullable=False, unique=True, index=True,
+        comment='归属用户（一人一个 Personal Agent）',
+    )
+    agent_id = Column(
+        Integer, ForeignKey('agents.id'), nullable=False, unique=True, index=True,
+        comment='对应的 Agent 身份',
+    )
+    workspace_id = Column(
+        Integer, ForeignKey('organizations.id'), nullable=True, index=True,
+        comment='默认工作区（组织）；为空表示用户尚未加入组织',
+    )
+
+    display_name = Column(String(128), nullable=True, comment='展示名称')
+    persona = Column(Text, nullable=True, comment='人格/自述（注入上下文）')
+    language = Column(String(16), default='zh-CN', nullable=False, comment='默认语言')
+    timezone = Column(String(64), nullable=True, comment='时区')
+    default_project_id = Column(
+        Integer, ForeignKey('projects.id'), nullable=True,
+        comment='默认项目（个人任务落点）',
+    )
+
+    auto_accept_delegations = Column(
+        Boolean, default=False, nullable=False,
+        comment='是否自动接受来自同事 Personal Agent 的委托（仍需项目访问权）',
+    )
+    delegation_policy = Column(
+        JSON, nullable=True,
+        comment='委托策略（预留：允许来源/最大并发/工作时间约束等）',
+    )
+    settings = Column(JSON, nullable=True, comment='其他个性化设置')
+    is_enabled = Column(Boolean, default=True, nullable=False, comment='是否启用')
+    provisioned_at = Column(DateTime, nullable=True, comment='自动创建时间')
+
+    user = relationship('User', foreign_keys=[user_id])
+    agent = relationship('Agent', foreign_keys=[agent_id])
+    default_project = relationship('Project', foreign_keys=[default_project_id])
+
+    def to_dict(self, include_agent=False, include_owner=False):
+        data = super().to_dict()
+        data['auto_accept_delegations'] = bool(self.auto_accept_delegations)
+        data['is_enabled'] = bool(self.is_enabled)
+        if include_agent and self.agent:
+            data['agent'] = self.agent.to_dict(include_stats=True)
+        if include_owner and self.user:
+            data['owner'] = {
+                'id': self.user.id,
+                'username': self.user.username,
+                'name': self.user.name or self.user.full_name or self.user.username,
+                'avatar_url': self.user.avatar_url,
+            }
+        return data
+
+
+class PersonalAgentDelegation(BaseModel):
+    """两个 Personal Agent 之间的一次任务委托。
+
+    生命周期：pending → accepted / declined / cancelled。
+    只有 accepted 会创建 TaskAssignment + AgentRun；accept 时若受托 Agent
+    尚无该项目访问权，会补建 CrossProjectAgent 授权（显式同意即授权）。
+    """
+
+    __tablename__ = 'personal_agent_delegations'
+    __table_args__ = (
+        Index('ix_personal_agent_delegations_to_status',
+              'to_user_id', 'status'),
+        Index('ix_personal_agent_delegations_from_status',
+              'from_user_id', 'status'),
+    )
+
+    task_id = Column(
+        BigInteger, ForeignKey('tasks.id'), nullable=False, index=True,
+        comment='被委托的任务',
+    )
+    from_user_id = Column(
+        Integer, ForeignKey('users.id'), nullable=False, index=True,
+        comment='委托方用户',
+    )
+    from_agent_id = Column(
+        Integer, ForeignKey('agents.id'), nullable=False, index=True,
+        comment='委托方 Personal Agent',
+    )
+    to_user_id = Column(
+        Integer, ForeignKey('users.id'), nullable=False, index=True,
+        comment='受托方用户',
+    )
+    to_agent_id = Column(
+        Integer, ForeignKey('agents.id'), nullable=False, index=True,
+        comment='受托方 Personal Agent',
+    )
+
+    status = Column(
+        String(20), default=DelegationStatus.PENDING, nullable=False,
+        index=True, comment='pending/accepted/declined/cancelled',
+    )
+    note = Column(Text, nullable=True, comment='委托说明')
+    assignment_id = Column(
+        Integer, ForeignKey('task_assignments.id'), nullable=True,
+        comment='接受后创建的分配 ID',
+    )
+    decided_at = Column(DateTime, nullable=True, comment='决定时间')
+
+    task = relationship('Task', foreign_keys=[task_id])
+    from_user = relationship('User', foreign_keys=[from_user_id])
+    from_agent = relationship('Agent', foreign_keys=[from_agent_id])
+    to_user = relationship('User', foreign_keys=[to_user_id])
+    to_agent = relationship('Agent', foreign_keys=[to_agent_id])
+    assignment = relationship('TaskAssignment', foreign_keys=[assignment_id])
+
+    def to_dict(self, include_task=True):
+        data = super().to_dict()
+        if include_task and self.task:
+            data['task'] = {
+                'id': self.task.id,
+                'title': self.task.title,
+                'status': self.task.status.value if hasattr(self.task.status, 'value') else self.task.status,
+                'priority': self.task.priority.value if hasattr(self.task.priority, 'value') else self.task.priority,
+                'project_id': self.task.project_id,
+            }
+        data['from_agent_name'] = self.from_agent.name if self.from_agent else None
+        data['to_agent_name'] = self.to_agent.name if self.to_agent else None
+        return data

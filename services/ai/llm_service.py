@@ -1,4 +1,4 @@
-"""LLM 调用编排：限流 → 缓存 → 请求 → 响应/错误映射 → 审计。
+"""LLM 调用编排：限流 → 工作区预算 → 缓存 → 请求 → 响应/错误映射 → 审计。
 
 call() 是编排器；限流/缓存/HTTP 错误分类/成功解析拆为独立方法，便于测试。
 """
@@ -18,6 +18,32 @@ from services.ai.errors import AIErrorCode, AIRequestContext
 from services.ai.rate_limiter import RateLimiter
 from services.ai.response_cache import AIResponseCache
 from services.ai.audit_logger import AIAuditLogger
+
+
+def collect_token_budget_violations(workspace_ids):
+    """检查若干工作区的 token 预算，返回超限明细（空列表即放行）。
+
+    纯读：不写库、不提交会话，异常由此调用方兜底（预算不可用时不应阻断服务）。
+    """
+    from services.budget_service import _applicable_budgets, get_usage
+
+    violations = []
+    for workspace_id in workspace_ids:
+        for budget in _applicable_budgets(int(workspace_id), None, None):
+            if budget.resource != 'tokens':
+                continue
+            usage = get_usage(budget)
+            if usage.get('not_tracked'):
+                continue
+            if usage['used'] >= budget.limit_value:
+                violations.append({
+                    'budget_id': budget.id,
+                    'workspace_id': int(workspace_id),
+                    'limit': budget.limit_value,
+                    'used': usage['used'],
+                    'period': budget.period,
+                })
+    return violations
 
 
 class LLMService:
@@ -138,6 +164,65 @@ class LLMService:
             'error_code': AIErrorCode.RATE_LIMIT_EXCEEDED.value,
             'retry_after': retry_after,
             'context': context.to_dict()
+        }
+
+    def _guard_workspace_budget(self, context: AIRequestContext,
+                                user_id: int) -> Optional[Dict[str, Any]]:
+        """工作区 Token 预算护栏：超限时拒绝本次 AI 调用。
+
+        `budgets` 表中 workspace 级 tokens 预算的用量来源正是 AIRequestLog
+        （即本入口产生的调用）。不在这里拦截，「预算控制」对人机 AI 功能
+        就是摆设：超限后仍会持续花钱，只是派发侧事后告警。
+        预算未配置 / 用量无法统计时放行（不阻断正常使用）。
+        """
+        if not user_id:
+            return None
+        try:
+            from models import db, User
+
+            user = db.session.get(User, user_id)
+            if user is None:
+                return None
+
+            # 解析用户所在工作区（组织成员/所有者），逐个检查
+            from models import Organization, OrganizationMember
+            workspace_ids = [
+                row[0] for row in db.session.query(OrganizationMember.organization_id)
+                .filter(OrganizationMember.user_id == user_id).all()
+            ]
+            owned = [
+                row[0] for row in db.session.query(Organization.id)
+                .filter(Organization.owner_id == user_id).all()
+            ]
+            workspace_ids = list({int(w) for w in workspace_ids + owned if w})
+            if not workspace_ids:
+                return None
+
+            violations = collect_token_budget_violations(workspace_ids)
+        except Exception as e:  # noqa: BLE001 — 预算查询失败不阻断正常调用
+            import logging
+            logging.getLogger(__name__).warning(
+                f"AI budget guard failed, allowing call: {e}")
+            return None
+
+        if not violations:
+            return None
+
+        context.error_code = AIErrorCode.BUDGET_EXCEEDED
+        top = violations[0]
+        context.error_message = (
+            f"Workspace token budget exceeded: used {top['used']} / "
+            f"{top['limit']} ({top['period']}). "
+            "Increase the budget in workspace settings or wait for the period to reset."
+        )
+        self.audit_logger.log(context)
+        return {
+            'success': False,
+            'error': context.error_message,
+            'error_code': AIErrorCode.BUDGET_EXCEEDED.value,
+            'upgrade_required': True,
+            'budget_violations': violations,
+            'context': context.to_dict(),
         }
 
     def _guard_cache(self, context: AIRequestContext, feature: str,
@@ -337,7 +422,12 @@ class LLMService:
             if blocked:
                 return blocked
 
-            # 2. 检查缓存
+            # 2. 工作区 Token 预算（硬上限）：超限直接拒绝，不再花钱
+            budget_blocked = self._guard_workspace_budget(context, user_id)
+            if budget_blocked:
+                return budget_blocked
+
+            # 3. 检查缓存
             hit = self._guard_cache(
                 context, feature, use_cache, cache_params, start_time)
             if hit is not None:

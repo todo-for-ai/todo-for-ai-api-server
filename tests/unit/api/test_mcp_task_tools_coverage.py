@@ -813,3 +813,61 @@ class TestStatusChangedSemantics:
         assert resp.status_code == 200
         assert "task_updated" in calls
         assert "task_status_changed" not in calls
+
+
+class TestTaskBudgetTools:
+    """MCP 任务预算工具：建任务带预算 / 查询 / 回报 / 越权。"""
+
+    def _body(self, resp):
+        body = resp.get_json()
+        return body.get("result") or body
+
+    def test_create_task_with_budget(self, client, mcp_env, db_session):
+        resp = call_tool(client, mcp_env["token"], "create_task", {
+            "project_id": mcp_env["project"].id, "title": "budget task",
+            "token_budget": 20000, "time_budget_seconds": 900,
+            "budget_policy": {"on_overrun": "stop", "note": "先做核心"},
+        })
+        assert resp.status_code == 200
+        body = self._body(resp)
+        assert body["token_budget"] == 20000
+        assert body["time_budget_seconds"] == 900
+        assert body["budget_policy"]["on_overrun"] == "stop"
+
+    def test_create_task_rejects_bad_budget(self, client, mcp_env):
+        resp = call_tool(client, mcp_env["token"], "create_task", {
+            "project_id": mcp_env["project"].id, "title": "bad budget",
+            "token_budget": -1,
+        })
+        assert resp.status_code == 200
+        body = self._body(resp)
+        assert "non-negative" in str(body)
+
+    def test_get_and_report_budget(self, client, mcp_env, db_session):
+        from models import Task
+        task = _make_task(db_session, mcp_env["project"], mcp_env["user"],
+                          token_budget=8000, time_budget_seconds=600)
+
+        resp = call_tool(client, mcp_env["token"], "get_task_budget",
+                         {"task_id": task.id})
+        body = self._body(resp)
+        assert body["has_budget"] is True
+        assert body["token_budget"] == 8000
+
+        resp = call_tool(client, mcp_env["token"], "report_task_budget",
+                         {"task_id": task.id, "tokens_used": 9000, "seconds_used": 700})
+        body = self._body(resp)
+        assert body["used"]["tokens"] == 9000
+        assert body["overrun"] is True
+        assert body["overrun_tokens"] == 1000
+
+    def test_budget_tools_deny_foreign_task(self, client, mcp_env, db_session):
+        foreign = _make_foreign_env(db_session)
+        task = _make_task(db_session, foreign["project"], foreign["user"],
+                          token_budget=1000)
+        for name, args in (
+            ("get_task_budget", {"task_id": task.id}),
+            ("report_task_budget", {"task_id": task.id, "tokens_used": 10}),
+        ):
+            resp = call_tool(client, mcp_env["token"], name, args)
+            assert "Access denied" in str(self._body(resp))

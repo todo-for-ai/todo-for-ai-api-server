@@ -173,7 +173,24 @@ def main() -> int:
         print("NOTE  基线中以下债务已消失，可从基线删除（棘轮只紧不松）：")
         for gone in sorted(baseline - set(fails)):
             print(f"  GONE  {gone}")
-    if blocking:
+    # 附带的静态守卫：api/ 模块内「引用了却从未导入/定义」的名字。
+    # 这类缺陷导入期无感、只在具体分支执行时 NameError 500，单测不覆盖就长期潜伏。
+    unresolved = 0
+    try:
+        import subprocess, sys as _sys
+        guard = subprocess.run(
+            [_sys.executable, str(__import__('pathlib').Path(__file__).parent
+                                 / 'check_unresolved_names.py'), 'api'],
+            capture_output=True, text=True,
+        )
+        if guard.returncode != 0:
+            unresolved = 1
+            print('\nFAIL  未定义引用检查未通过：')
+            print(guard.stdout.strip()[-3000:])
+    except Exception as exc:  # noqa: BLE001 — 守卫自身出错不应掩盖结构审计结论
+        print(f'\nWARN  未定义引用检查执行失败：{exc}')
+
+    if blocking or unresolved:
         print(f"\n结果：{len(blocking)} 项新增 FAIL，{len(tracked)} 项存量债务，{len(warns)} 项 WARN")
         return 1
     print(f"\n结果：PASS（存量债务 {len(tracked)} 项，WARN {len(warns)} 项）")

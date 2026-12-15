@@ -114,10 +114,13 @@ def _pick_agent_for_step(wf_run, step_def):
         required = set(step_def.required_capabilities)
         is_coordination_step = "coordination" in required or "management" in required
 
-        # Phase 1: Search own agents
+        # Phase 1: Search own agents（owner_id 是协作侧的用户归属；工作区/组织
+        # 侧建的 Agent 只填 creator_user_id，两者都要认，否则工作区 Agent 永远
+        # 匹配不上步骤）
         candidates = Agent.query.filter(
             Agent.status == AgentStatus.ACTIVE,
-            Agent.owner_id == wf_run.owner_id,
+            db.or_(Agent.owner_id == wf_run.owner_id,
+                   Agent.creator_user_id == wf_run.owner_id),
         ).all()
 
         scored = []
@@ -140,7 +143,14 @@ def _pick_agent_for_step(wf_run, step_def):
             # Reputation bonus
             rep = AgentReputation.query.filter_by(agent_id=c.id).first()
             rep_bonus = int((rep.score - 50) * 0.3) if rep and rep.score > 50 else 0
-            scored.append((c, match_count * 10 + role_bonus - workload_penalty + rep_bonus, active_count))
+            # 能托管运行（runner_enabled）的 Agent 才能真正执行任务，优先；
+            # 只登记身份、没开 runner 的 Agent 拿到租约也没人干活。
+            runtime_bonus = 200 if c.runner_enabled else 0
+            scored.append((
+                c,
+                match_count * 10 + role_bonus - workload_penalty + rep_bonus + runtime_bonus,
+                active_count,
+            ))
 
         # Phase 2: If no good match, search cross-project agents
         if not scored or scored[0][1] < 20:
@@ -181,20 +191,88 @@ def _pick_agent_for_step(wf_run, step_def):
             agent = scored[0][0]
 
     if not agent:
-        leader = Agent.query.filter_by(
-            status=AgentStatus.ACTIVE, owner_id=wf_run.owner_id,
-            collaboration_role="leader",
-        ).first()
-        if leader:
-            agent = leader
-        else:
-            agent = Agent.query.filter_by(
-                status=AgentStatus.ACTIVE, owner_id=wf_run.owner_id,
-            ).first()
+        own = db.or_(Agent.owner_id == wf_run.owner_id,
+                     Agent.creator_user_id == wf_run.owner_id)
+        # 兜底时同样优先能托管执行的 Agent（先 leader 后普通）
+        agent = (
+            Agent.query.filter(Agent.status == AgentStatus.ACTIVE, own,
+                               Agent.collaboration_role == "leader",
+                               Agent.runner_enabled.is_(True)).first()
+            or Agent.query.filter(Agent.status == AgentStatus.ACTIVE, own,
+                                  Agent.runner_enabled.is_(True)).first()
+            or Agent.query.filter(Agent.status == AgentStatus.ACTIVE, own,
+                                  Agent.collaboration_role == "leader").first()
+            or Agent.query.filter(Agent.status == AgentStatus.ACTIVE, own).first()
+        )
     return agent
 
 
 # ── Step start ─────────────────────────────────────────────────────────
+
+def _lease_task_for_agent(task, agent):
+    """为工作流步骤任务建 attempt + lease，使其进入 runtime 的 pull 视野。
+
+    返回 (attempt_id, lease_id)；该 Agent 不能托管执行（runner_enabled=False）
+    时返回 (None, None) 且不建租约——否则租约被一个不会干活的 Agent 占着，
+    其他 Agent 的 pull 会把它当「正在执行」跳过，任务永久卡在 TODO。
+    没有租约时任务留在 TODO，由工作区里任意能跑任务的 Agent pull 领取。
+    """
+    from datetime import timedelta
+
+    from api.agent_common import generate_id, now_utc
+    from models import AgentTaskAttempt, AgentTaskAttemptState, AgentTaskLease
+    from services.lease_policy import effective_lease_ttl
+
+    if not getattr(agent, 'runner_enabled', False):
+        return None, None
+
+    now = now_utc()
+    # 同任务已有活跃租约（重试残留）则复用，避免唯一约束 (task_id, active) 冲突
+    existing = AgentTaskLease.query.filter(
+        AgentTaskLease.task_id == task.id,
+        AgentTaskLease.active.is_(True),
+    ).first()
+    if existing:
+        if existing.expires_at > now:
+            return existing.attempt_id, existing.lease_id
+        # 过期租约：若已存在 inactive 行则删除，否则置空
+        inactive_exists = AgentTaskLease.query.filter(
+            AgentTaskLease.task_id == task.id,
+            AgentTaskLease.active.is_(False),
+        ).first()
+        if inactive_exists:
+            db.session.delete(existing)
+        else:
+            existing.active = False
+        db.session.flush()
+
+    attempt_id = generate_id('att')
+    lease_id = generate_id('lea')
+    lease_exp = now + timedelta(seconds=effective_lease_ttl(agent_id=agent.id))
+
+    db.session.add(AgentTaskAttempt(
+        attempt_id=attempt_id,
+        task_id=task.id,
+        agent_id=agent.id,
+        workspace_id=agent.workspace_id,
+        state=AgentTaskAttemptState.ACTIVE,
+        lease_id=lease_id,
+        started_at=now,
+        created_by=f'workflow:{agent.id}',
+    ))
+    db.session.add(AgentTaskLease(
+        lease_id=lease_id,
+        task_id=task.id,
+        attempt_id=attempt_id,
+        agent_id=agent.id,
+        workspace_id=agent.workspace_id,
+        expires_at=lease_exp,
+        active=True,
+        created_by=f'workflow:{agent.id}',
+    ))
+    db.session.flush()
+    return attempt_id, lease_id
+
 
 def _start_step(wf_run, step_run, step_def, now):
     """Start a single step: find a matching Agent, create a task, and claim it.
@@ -335,6 +413,11 @@ def _start_step(wf_run, step_run, step_def, now):
     db.session.flush()  # 立即取 task.id——否则下方 assignment/run 会拿到 None
     step_run.task_id = task.id
 
+    # 与 pull 协议对齐：建 AgentTaskAttempt + AgentTaskLease，任务才真的可被
+    # runtime 领取（runtime 只认租约表，不认识 TaskAssignment/AgentRun）。
+    # 没有租约时，步骤任务永远停在 TODO，DAG 不推进——多 Agent 协作断在第一步。
+    attempt_id, lease_id = _lease_task_for_agent(task, agent)
+
     # Claim the task for the agent
     assignment = TaskAssignment.create(
         task_id=task.id,
@@ -376,6 +459,28 @@ def _start_step(wf_run, step_run, step_def, now):
         "agent_id": agent.id,
         "agent_name": agent.name,
     })
+
+    # 持有租约的 runtime 在线时可直接推送（离线则等下一次 pull 兜底）
+    if attempt_id and lease_id:
+        try:
+            from api.agent_runtime_websocket import push_task_to_agent
+            push_task_to_agent(agent.id, {
+                'task_id': task.id,
+                'attempt_id': attempt_id,
+                'lease_id': lease_id,
+                'payload': {
+                    'title': task.title,
+                    'content': task.content,
+                    'prompt': task.title or task.content or '',
+                    'dod': task.dod or [],
+                },
+                'project_id': task.project_id,
+                'workspace_id': agent.workspace_id,
+                'workflow_run_id': wf_run.id,
+                'step_key': step_def.step_key,
+            })
+        except Exception:  # noqa: BLE001 - 推送失败不影响 pull 兜底
+            pass
 
 
 # ── DAG advancement ───────────────────────────────────────────────────

@@ -98,6 +98,23 @@ class ApiResponse:
 
 
 
+def get_pagination_args(default_per_page=20, max_per_page=100):
+    """从请求读取 (page, per_page)，供需要自定义分页默认值的端点使用。
+
+    统一处理非法输入（非数字/越界），避免各域自行解析时格式漂移。
+    """
+    try:
+        page = max(int(request.args.get('page', 1)), 1)
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        per_page = int(request.args.get('per_page', default_per_page))
+    except (TypeError, ValueError):
+        per_page = default_per_page
+    per_page = min(max(per_page, 1), max_per_page)
+    return page, per_page
+
+
 def paginate_query(query, page=1, per_page=20, max_per_page=100, serializer=None):
     """
     优化的分页查询工具函数 - 使用延迟加载提升性能

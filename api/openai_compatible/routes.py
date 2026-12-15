@@ -183,9 +183,27 @@ def chat_completions():
 
         # 7. 处理响应
         if not result['success']:
-            error_code = result.get('error_code', 500)
-            error_msg = result.get('error', 'Unknown error')
-            return ApiResponse.error(error_msg, error_code).to_response()
+            # 内部错误码（1xxx）不能当 HTTP 状态码：超预算映射为 402，
+            # 限流 429，配置/鉴权类 400/401，其余 502（上游故障）。
+            from services.ai.errors import AIErrorCode
+            internal = result.get('error_code')
+            try:
+                internal_code = AIErrorCode(internal)
+            except (TypeError, ValueError):
+                internal_code = AIErrorCode.UNKNOWN_ERROR
+            http_status = {
+                AIErrorCode.BUDGET_EXCEEDED: 402,
+                AIErrorCode.RATE_LIMIT_EXCEEDED: 429,
+                AIErrorCode.CONFIG_NOT_FOUND: 400,
+                AIErrorCode.API_KEY_INVALID: 401,
+                AIErrorCode.MODEL_NOT_FOUND: 404,
+                AIErrorCode.INSUFFICIENT_FUNDS: 402,
+                AIErrorCode.TIMEOUT: 504,
+            }.get(internal_code, 502)
+            return ApiResponse.error(
+                result.get('error', 'Unknown error'), http_status,
+                error_details={'code': internal_code.name},
+            ).to_response()
 
         content = result.get('data', '')
         usage = result.get('usage', {})

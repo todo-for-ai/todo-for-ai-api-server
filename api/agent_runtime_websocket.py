@@ -100,8 +100,8 @@ class AgentRuntimeNamespace(Namespace):
         })
         return True
 
-    def on_disconnect(self):
-        """Handle client disconnect"""
+    def on_disconnect(self, reason=None):
+        """Handle client disconnect（python-socketio 5.x 会传入原因）"""
         agent_id = socketio_session.get('agent_id')
         if agent_id:
             _CONNECTED_AGENT_IDS.discard(agent_id)

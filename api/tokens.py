@@ -6,6 +6,7 @@ from flask import Blueprint, request, jsonify, g
 from models import db, ApiToken, User
 from core.auth import unified_auth_required, get_current_user
 from api.base import ApiResponse
+from .base import handle_api_error
 
 tokens_bp = Blueprint('tokens', __name__)
 

@@ -17,6 +17,7 @@ import os
 import sys
 import threading
 import uuid as _uuid
+from urllib.parse import urlencode
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../../.."))
 
@@ -187,9 +188,12 @@ class TestWeCom:
         encrypt = wecom_crypto.encrypt_message(WECOM_AES_KEY, echo_plain, str(ws_env['org'].id))
         ts, nonce = '1700000000', 'nonce1'
         sig = wecom_crypto.signature(WECOM_TOKEN, ts, nonce, encrypt)
+        # 密文是 base64，可能含 '+'/'/'，必须 URL 编码，否则 '+' 会被解析成空格
+        query = urlencode({
+            'msg_signature': sig, 'timestamp': ts, 'nonce': nonce, 'echostr': encrypt,
+        })
         resp = client.get(
-            f"{BASE_URL}/connectors/wecom/{ws_env['org'].id}/callback"
-            f"?msg_signature={sig}&timestamp={ts}&nonce={nonce}&echostr={encrypt}")
+            f"{BASE_URL}/connectors/wecom/{ws_env['org'].id}/callback?{query}")
         assert resp.status_code == 200
         assert resp.get_data(as_text=True) == echo_plain
 

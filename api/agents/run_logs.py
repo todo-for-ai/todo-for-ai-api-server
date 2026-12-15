@@ -19,6 +19,7 @@ from ._shared import (
     validate_json_request,
     flush_sse_notifications,
 )
+from .task_shared_context import _RUN_LOG_LEVELS, _RUN_LOG_MAX_PER_CALL
 
 
 @agents_bp.route("/runs/<int:run_id>/logs", methods=["GET"])
@@ -124,6 +125,5 @@ def append_run_logs(run_id):
 # ---------------------------------------------------------------------------
 # Task Templates — reusable task blueprints
 # ---------------------------------------------------------------------------
-
 
 

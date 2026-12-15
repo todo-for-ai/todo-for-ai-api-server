@@ -34,6 +34,7 @@ from ._shared import (
     parse_enum,
 )
 from ._dispatch_helpers import create_assignment_with_run, cancel_assignment_for_handoff
+from models import TaskPriority
 
 
 @agents_bp.route("/tasks/<int:task_id>/handoff", methods=["POST"])
@@ -139,7 +140,7 @@ def handoff_task(task_id):
             project_id=task.project_id,
             detail={
                 "from_agent_id": source_assignment.agent_id if source_assignment else None,
-                "to_agent_id": to_agent.id,
+                "to_agent_id": target_agent.id,
                 "assignment_id": assignment.id,
             },
             ip_address=_client_ip(),
@@ -250,4 +251,3 @@ def create_subtask(task_id):
     except Exception as e:
         db.session.rollback()
         return ApiResponse.error(f"Failed to create subtask: {str(e)}", 500).to_response()
-

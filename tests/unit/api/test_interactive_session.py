@@ -198,6 +198,17 @@ class TestUserChatDownlink:
         )
         assert len(resp_all.get_json()["data"]["messages"]) == 3
 
+        # daemon 实际调用路径是 /agent/tasks/<id>/chat（见 agent-runtime
+        # platform_client.get_task_chat）；旧路径 /tasks/agent/<id>/chat 是历史写法。
+        # 两者必须等价，否则每轮 attempt 拉留言 404、用户追问永远注入不进 prompt。
+        resp_alias = client.get(
+            f"{BASE_URL}/agent/tasks/{task.id}/chat?after_id={first_id}",
+            headers=ctx["headers"],
+        )
+        assert resp_alias.status_code == 200
+        assert [m["content"] for m in resp_alias.get_json()["data"]["messages"]] == [
+            "message-1", "message-2"]
+
 
 class TestRuntimeEventForwarding:
     def test_emit_batch_forwards_to_task_room(self, client, db_session, runtime_auth_factory, project_factory, task_factory):

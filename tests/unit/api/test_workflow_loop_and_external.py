@@ -260,6 +260,12 @@ class TestCommitClosesLoop:
     def _attempt_and_lease(self, agent, task):
         from models import AgentTaskAttempt, AgentTaskAttemptState, AgentTaskLease
 
+        # 步骤启动时已为任务建好租约（runtime 可领取）；这里沿用它，
+        # 模拟另一侧 Agent 已接手执行，而不是再插一条（会撞唯一约束）。
+        existing = AgentTaskLease.query.filter_by(task_id=task.id, active=True).first()
+        if existing:
+            return existing.attempt_id, existing.lease_id
+
         attempt_id = f"att_{uuid.uuid4().hex[:8]}"
         lease_id = f"lea_{uuid.uuid4().hex[:8]}"
         db.session.add(AgentTaskAttempt(

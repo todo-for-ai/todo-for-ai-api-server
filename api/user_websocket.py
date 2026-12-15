@@ -51,8 +51,8 @@ class UserNamespace(Namespace):
         })
         return True
 
-    def on_disconnect(self):
-        """Handle user disconnect"""
+    def on_disconnect(self, reason=None):
+        """Handle user disconnect（python-socketio 5.x 会传入原因）"""
         pass
 
     def on_join_task(self, data):

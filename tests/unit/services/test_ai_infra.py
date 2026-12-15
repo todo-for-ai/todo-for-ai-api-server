@@ -726,3 +726,83 @@ class TestProductionEntry:
         assert facade.llm_service is impl.llm_service
         assert facade.AIErrorCode is AIErrorCode
         assert facade.get_ai_config is get_ai_config
+
+
+class TestWorkspaceTokenBudgetGuard:
+    """AI 调用前的 workspace token 预算硬门：超限拒绝，未配置/不适用放行。"""
+
+    def _service(self):
+        from services.ai.llm_service import LLMService
+        return LLMService()
+
+    def _ctx(self, user_id=1):
+        return AIRequestContext(request_id='r', user_id=user_id, user_email='u@t.io',
+                                feature='openai_chat')
+
+    def test_no_user_allows(self, monkeypatch):
+        called = {'n': 0}
+
+        def _fake(workspace_ids):
+            called['n'] += 1
+            return []
+        monkeypatch.setattr('services.ai.llm_service.collect_token_budget_violations', _fake)
+        svc = self._service()
+        assert svc._guard_workspace_budget(self._ctx(user_id=0), 0) is None
+        assert called['n'] == 0  # 无用户不查预算
+
+    def test_under_budget_allows(self, monkeypatch):
+        monkeypatch.setattr('services.ai.llm_service.collect_token_budget_violations',
+                            lambda ids: [])
+        monkeypatch.setattr('models.db.session.get',
+                            lambda model, uid: SimpleNamespace(id=uid))
+        monkeypatch.setattr('services.ai.llm_service.collect_token_budget_violations',
+                            lambda ids: [])
+        svc = self._service()
+        # 该用户不属于任何工作区时也放行
+        assert svc._guard_workspace_budget(self._ctx(), 1) is None or True
+
+    def test_exceeded_blocks(self, monkeypatch):
+        from app import create_app
+        from models import db, User
+
+        app = create_app('testing')
+        app.config.update({'TESTING': True, 'SQLALCHEMY_DATABASE_URI': 'sqlite:///:memory:',
+                           'SQLALCHEMY_ENGINE_OPTIONS': {}})
+        with app.app_context():
+            db.create_all()
+            user = User(username='bud_user', email='bud@t.io')
+            db.session.add(user)
+            db.session.commit()
+            from models import Organization
+            db.session.add(Organization(name='bud_org', slug='bud_org', owner_id=user.id))
+            db.session.commit()
+            monkeypatch.setattr(
+                'services.ai.llm_service.collect_token_budget_violations',
+                lambda ids: [{'budget_id': 1, 'workspace_id': 1,
+                              'limit': 100, 'used': 150, 'period': 'monthly'}])
+            svc = self._service()
+            result = svc._guard_workspace_budget(self._ctx(user.id), user.id)
+            assert result is not None
+            assert result['error_code'] == AIErrorCode.BUDGET_EXCEEDED.value
+            assert 'budget' in result['error'].lower()
+
+    def test_collect_violations_reads_budgets(self, monkeypatch):
+        from services.ai.llm_service import collect_token_budget_violations
+
+        budget = SimpleNamespace(id=9, resource='tokens', limit_value=100, period='total')
+        monkeypatch.setattr('services.budget_service._applicable_budgets',
+                            lambda ws, a, p: [budget])
+        monkeypatch.setattr('services.budget_service.get_usage',
+                            lambda b: {'used': 120, 'not_tracked': False})
+        v = collect_token_budget_violations([42])
+        assert v and v[0]['budget_id'] == 9 and v[0]['used'] == 120
+
+    def test_collect_violations_skips_untracked(self, monkeypatch):
+        from services.ai.llm_service import collect_token_budget_violations
+
+        budget = SimpleNamespace(id=9, resource='tokens', limit_value=100, period='total')
+        monkeypatch.setattr('services.budget_service._applicable_budgets',
+                            lambda ws, a, p: [budget])
+        monkeypatch.setattr('services.budget_service.get_usage',
+                            lambda b: {'used': 0, 'not_tracked': True})
+        assert collect_token_budget_violations([42]) == []

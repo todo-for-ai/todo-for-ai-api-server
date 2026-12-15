@@ -18,8 +18,15 @@ from ._shared import (
     AgentExperience,
     AuditLog,
     get_request_args,
+    get_pagination_args,
     paginate_query,
     parse_enum,
+    ProjectMember,
+    Task,
+    TaskAssignment,
+    TaskAssignmentState,
+    _client_ip,
+    validate_json_request,
 )
 
 @agents_bp.route("/<int:agent_id>/knowledge", methods=["GET"])
@@ -61,15 +68,12 @@ def list_knowledge_entries(agent_id):
 
     include_content = request.args.get("include_content", "true").lower() == "true"
     query = query.order_by(KnowledgeEntry.updated_at.desc())
-    result = paginate_query(query, default_per_page=50)
-
-    entries = [e.to_dict(include_content=include_content) for e in result.items]
-    return ApiResponse.success({
-        "items": entries,
-        "total": result.total,
-        "page": result.page,
-        "per_page": result.per_page,
-    }).to_response()
+    page, per_page = get_pagination_args(default_per_page=50)
+    result = paginate_query(
+        query, page, per_page,
+        serializer=lambda e: e.to_dict(include_content=include_content),
+    )
+    return ApiResponse.success(result).to_response()
 
 
 @agents_bp.route("/<int:agent_id>/knowledge", methods=["POST"])
@@ -267,14 +271,12 @@ def list_shared_knowledge():
         )
 
     query = query.order_by(KnowledgeEntry.updated_at.desc())
-    result = paginate_query(query, default_per_page=50)
-    entries = [e.to_dict(include_content=False) for e in result.items]
-    return ApiResponse.success({
-        "items": entries,
-        "total": result.total,
-        "page": result.page,
-        "per_page": result.per_page,
-    }).to_response()
+    page, per_page = get_pagination_args(default_per_page=50)
+    result = paginate_query(
+        query, page, per_page,
+        serializer=lambda e: e.to_dict(include_content=False),
+    )
+    return ApiResponse.success(result).to_response()
 
 
 @agents_bp.route("/<int:agent_id>/knowledge/auto-extract", methods=["POST"])

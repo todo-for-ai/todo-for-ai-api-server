@@ -28,6 +28,29 @@ MAX_TITLE_LENGTH = 200
 MAX_DESCRIPTION_LENGTH = 5000
 
 # 提示词模板
+TASK_ASSESS_SYSTEM_PROMPT = """你是任务复杂度评估专家。你的唯一职责是评估一个任务有多复杂、该不该拆、拆几块，
+不要提前给出子任务内容（那是拆解环节的事）。
+
+评估维度：
+1. 涉及面（单一模块 / 跨模块 / 跨系统）
+2. 依赖与不确定性（是否需要外部信息、是否有未知接口）
+3. 验收难度（能否用机器验证，还是要人工判断）
+4. 预估工作量
+
+评分规则：complexity_score 取 1-10 的整数。
+推荐子任务数 recommended_subtasks 取 0-20：任务足够小就返回 0（不建议拆）。
+
+返回格式必须是有效 JSON：
+{
+    "complexity_score": 7,
+    "recommended_subtasks": 3,
+    "should_split": true,
+    "estimated_hours": 12,
+    "reasoning": "一句话说明为什么是这个分数",
+    "risk_factors": ["跨系统调用，接口未定"],
+    "suggested_focus": ["接口联调", "回滚策略"]
+}"""
+
 TASK_SPLIT_SYSTEM_PROMPT = """你是一个专业的任务拆分专家。请将大任务拆分为可执行的子任务。
 
 拆分原则：
@@ -145,6 +168,86 @@ def parse_llm_json_response(content: str) -> dict:
         pass
 
     return {'success': False, 'error': 'Failed to parse JSON', 'raw': content}
+
+
+@ai_task_split_bp.route('/tasks/<int:task_id>/complexity-assessment', methods=['POST'])
+@unified_auth_required
+def assess_task_complexity(task_id):
+    """任务复杂度评估（独立产物，不创建任何子任务）。
+
+    为什么单独有这一步：拆解是一次性重写任务结构的操作，拆分前先拿到
+    「该不该拆、拆几块、风险在哪」的判断，比让模型一把拆完更可控——
+    用户可以先看评估，再决定是否调用 ai-split（并可沿用评估建议的块数）。
+    这也是派发侧「任务该整体交给一个 Agent 还是分散给多个」的依据。
+    """
+    task = db.session.get(Task, task_id)
+    if not task:
+        return ApiResponse.not_found('Task not found').to_response()
+
+    user = get_current_user()
+    if not user or not user.can_access_project(task.project):
+        return ApiResponse.forbidden('Access denied').to_response()
+
+    try:
+        user_prompt = (
+            f"任务标题：{sanitize_input(task.title, MAX_TITLE_LENGTH)}\n"
+            f"任务描述：{sanitize_input(task.content or '', MAX_DESCRIPTION_LENGTH)}\n"
+            f"优先级：{task.priority.value if task.priority else 'medium'}\n"
+            f"已有能力要求：{', '.join(task.required_capabilities or []) or '无'}\n"
+            f"验收标准(DoD)：{task.dod or '无'}"
+        )
+        result = call_llm_production(
+            feature='task_complexity',
+            messages=[
+                {"role": "system", "content": TASK_ASSESS_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            user_id=user.id,
+            user_email=user.email,
+            use_cache=True,
+            cache_params={'task_id': task.id, 'title': task.title, 'version': 'v1'},
+            temperature=0.3,   # 评估要稳定，不要发散
+            max_tokens=800,
+        )
+        if not result['success']:
+            code = result.get('error_code', AIErrorCode.UNKNOWN_ERROR.value)
+            if code == AIErrorCode.RATE_LIMIT_EXCEEDED.value:
+                return ApiResponse.error('Rate limit exceeded', 429).to_response()
+            return ApiResponse.error(f"Assessment failed: {result.get('error')}", 500).to_response()
+
+        parsed = parse_llm_json_response(result['data'])
+        if not parsed['success']:
+            return ApiResponse.error(f"Parse failed: {parsed.get('error')}", 500).to_response()
+
+        raw = parsed['data'] or {}
+        try:
+            score = max(1, min(int(raw.get('complexity_score') or 1), 10))
+        except (TypeError, ValueError):
+            return ApiResponse.error('complexity_score must be an integer 1-10', 502).to_response()
+        try:
+            recommended = max(0, min(int(raw.get('recommended_subtasks') or 0), MAX_SUBTASKS))
+        except (TypeError, ValueError):
+            recommended = 0
+
+        # should_split 以「推荐数 >= 最小拆分块数」为准，不迷信模型自报的布尔值
+        should_split = bool(raw.get('should_split')) and recommended >= MIN_SUBTASKS
+        return ApiResponse.success({
+            'task_id': task.id,
+            'complexity_score': score,
+            'recommended_subtasks': recommended,
+            'should_split': should_split,
+            'estimated_hours': raw.get('estimated_hours'),
+            'reasoning': str(raw.get('reasoning') or '')[:500],
+            'risk_factors': [str(x)[:200] for x in (raw.get('risk_factors') or [])][:10],
+            'suggested_focus': [str(x)[:200] for x in (raw.get('suggested_focus') or [])][:10],
+            'ai_metadata': {
+                'request_id': result.get('context', {}).get('request_id'),
+                'cached': result.get('cached', False),
+                'tokens_used': result.get('usage', {}).get('total_tokens', 0),
+            },
+        }, 'Complexity assessment ready').to_response()
+    except Exception as e:  # noqa: BLE001 — 评估失败不影响主流程
+        return handle_api_error(e)
 
 
 @ai_task_split_bp.route('/tasks/<int:task_id>/ai-split', methods=['POST'])

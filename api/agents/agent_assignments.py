@@ -381,13 +381,27 @@ def update_assignment(agent_id, assignment_id):
         db.session.commit()
         flush_sse_notifications()
 
-        return ApiResponse.success(
-            {
-                "assignment": assignment.to_dict(include_task=True, include_agent=True),
-                "run": run.to_dict() if run else None,
-            },
-            "Assignment updated successfully",
-        ).to_response()
+        # 跨站任务（由站点联邦建出来）的进度要送回来源站点：否则发起方只看得到
+        # 「已派出」和最终结果两个点，中间几十分钟是黑盒。失败不阻断本地更新。
+        federation_progress = None
+        progress_value = data.get("progress_rate")
+        if progress_value is not None or data.get("state") == "in_progress":
+            try:
+                from services.federation import report_progress_to_origin
+                pct = assignment.progress_rate if progress_value is not None else 0
+                note = str(data.get("output_summary") or data.get("notes") or "")[:200]
+                federation_progress = report_progress_to_origin(task, pct, note)
+            except Exception:  # noqa: BLE001 — 纯观测增强，绝不能影响 assignment 更新
+                federation_progress = None
+
+        payload = {
+            "assignment": assignment.to_dict(include_task=True, include_agent=True),
+            "run": run.to_dict() if run else None,
+        }
+        if federation_progress:
+            payload["federation_progress"] = federation_progress
+
+        return ApiResponse.success(payload, "Assignment updated successfully").to_response()
 
     except Exception as e:
         db.session.rollback()

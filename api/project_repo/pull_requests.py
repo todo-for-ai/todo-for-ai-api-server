@@ -51,6 +51,63 @@ from ._shared import (
 
 # ── 任务 PR 端点 ──
 
+def open_pr_for_branch(task: Task, binding: ProjectRepoBinding, head_branch: str,
+                       base_branch: Optional[str] = None, title: Optional[str] = None,
+                       actor_created_by: str = 'user:system',
+                       create_branch_if_missing: bool = True):
+    """为任务开 PR 的统一实现（端点 / 审批回调 / Agent 提交自动开 PR 共用）。
+
+    返回 (outcome, pr_data)：
+    - outcome: {pr_created, branch_ready, branch_created, reason?, ...}
+    - pr_data: 创建成功时的 GitHub PR 对象；422（暂无差异）时为最小占位。
+
+    422 语义：分支刚建出来还没有差异时 GitHub 拒绝开 PR——不算失败，
+    返回 pr_created=False + reason='no_commits_yet'，Agent 推送后再调即可。
+    """
+    base_branch = (base_branch or binding.default_branch or 'main').strip()
+    head_branch = head_branch.strip()
+    if head_branch == base_branch:
+        raise ValueError('head_branch must differ from base_branch')
+
+    client = _shared.GitHubClient(_shared.resolve_token(binding))
+    branch_created = False
+    if create_branch_if_missing:
+        branch_created = client.ensure_branch(
+            binding.repo_owner, binding.repo_name, head_branch, base_branch,
+        )
+    title = (title or f"[Task #{task.id}] {task.title}").strip()
+    body = f"Automated pull request for task #{task.id} ({task.title})."
+
+    try:
+        pr_data = client.create_pull_request(
+            binding.repo_owner, binding.repo_name, head_branch, base_branch, title, body,
+        )
+        pr_created, reason = True, None
+    except _shared.GitHubClientError as e:
+        if e.status_code == 422:
+            pr_created, reason = False, 'no_commits_yet'
+            pr_data = {'head': {'ref': head_branch}, 'base': {'ref': base_branch}}
+        else:
+            raise
+
+    if pr_created:
+        _shared._upsert_pr_evidence(task, binding, pr_data, created_by=actor_created_by)
+
+    return {
+        'pr_created': pr_created,
+        'reason': reason,
+        'branch_ready': True,
+        'branch_created': branch_created,
+        'head_branch': head_branch,
+        'base_branch': base_branch,
+        'pr': {
+            'number': pr_data.get('number'),
+            'url': pr_data.get('html_url'),
+            'state': pr_data.get('state'),
+        } if pr_created else None,
+    }, pr_data
+
+
 @project_repo_bp.route('/tasks/<int:task_id>/pull-request', methods=['POST'])
 @unified_auth_required
 def create_task_pull_request(task_id: int):
@@ -118,53 +175,20 @@ def create_task_pull_request(task_id: int):
                 'base_branch': base_branch,
             }, message='PR creation queued for approval').to_response()
 
-        client = _shared.GitHubClient(_shared.resolve_token(binding))
-        branch_created = False
-        if data.get('create_branch_if_missing', True):
-            branch_created = client.ensure_branch(
-                binding.repo_owner, binding.repo_name, head_branch, base_branch,
-            )
-
-        title = (data.get('title') or f"[Task #{task.id}] {task.title}").strip()
-        body = data.get('body') or f"Automated pull request for task #{task.id} ({task.title})."
-
-        try:
-            pr_data = client.create_pull_request(
-                binding.repo_owner, binding.repo_name, head_branch, base_branch, title, body,
-            )
-            pr_created, reason = True, None
-        except _shared.GitHubClientError as e:
-            # 分支刚建出来还没有差异时，GitHub 返回 422：不算失败，等 Agent 推送后重开
-            if e.status_code == 422:
-                pr_created, reason = False, 'no_commits_yet'
-                pr_data = {'head': {'ref': head_branch}, 'base': {'ref': base_branch}}
-            else:
-                raise
-
-        if pr_created:
-            _upsert_pr_evidence(task, binding, pr_data, created_by=f'user:{get_current_user().id}')
+        outcome, pr_data = open_pr_for_branch(
+            task, binding, head_branch, base_branch,
+            title=data.get('title'), actor_created_by=f'user:{get_current_user().id}',
+            create_branch_if_missing=data.get('create_branch_if_missing', True))
         db.session.commit()
 
         # L2：验证证据全通过时创建后立即自动合并
         auto_merged = None
-        if pr_created and autonomy_level >= AUTONOMY_L2_AUTO_MERGE:
+        if outcome['pr_created'] and autonomy_level >= AUTONOMY_L2_AUTO_MERGE:
             auto_merged = _maybe_autonomous_merge(task, binding, get_current_user())
             db.session.commit()
 
-        return ApiResponse.success(data={
-            'pr_created': pr_created,
-            'reason': reason,
-            'branch_ready': True,
-            'branch_created': branch_created,
-            'head_branch': head_branch,
-            'base_branch': base_branch,
-            'auto_merged': auto_merged,
-            'pr': {
-                'number': pr_data.get('number'),
-                'url': pr_data.get('html_url'),
-                'state': pr_data.get('state'),
-            } if pr_created else None,
-        }, message='Pull request flow processed').to_response()
+        outcome['auto_merged'] = auto_merged
+        return ApiResponse.success(data=outcome, message='Pull request flow processed').to_response()
     except _shared.GitHubClientError as e:
         db.session.rollback()
         return ApiResponse.error(str(e), e.status_code if e.status_code < 500 else 502).to_response()

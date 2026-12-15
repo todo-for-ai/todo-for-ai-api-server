@@ -29,6 +29,7 @@ from .._shared import (
     WorkflowStatus,
     SandboxViolation,
 )
+from sqlalchemy import func
 
 
 @agents_bp.route("/workflows/step-stats", methods=["GET"])

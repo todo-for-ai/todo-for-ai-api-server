@@ -73,7 +73,7 @@ from models.agent import (
     LEASED_EXECUTION_STATES,
     mark_stale_agents_offline,
 )
-from ..base import ApiResponse, get_request_args, paginate_query, validate_json_request
+from ..base import ApiResponse, get_pagination_args, get_request_args, paginate_query, validate_json_request
 from ..sse import notify_sse
 from . import agents_bp  # noqa: E402  (defined in __init__.py)
 
@@ -543,12 +543,13 @@ def _expand_capabilities(capabilities: set[str]) -> set[str]:
 def score_task_for_agent(task, agent):
     capabilities = normalize_match_terms(agent.capabilities or [])
     if not capabilities:
+        # 无能力 Agent 也必须能回答「缺什么」（否则预览解释不出缺口）
         return {
             "score": 0,
             "matched_capabilities": [],
             "matched_tags": [],
             "matched_text": [],
-            "missing_required": [],
+            "missing_required": list(task.required_capabilities or []),
         }
 
     task_tags = normalize_match_terms(task.tags or [])

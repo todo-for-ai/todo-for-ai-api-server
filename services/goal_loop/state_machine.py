@@ -76,6 +76,32 @@ def _planner_failure(loop, reason: str, exc: Exception, _chain_depth=0) -> dict:
     return _register_stall(loop, reason)
 
 
+def _await_executor(loop, step: dict) -> dict:
+    """没有在线执行者时的处理：进入「等待执行者」，不算受阻。
+
+    自主持续性的关键区分：
+    - 规划失败/blocked 是循环自身的问题 → 计 stall（可能最终停车）；
+    - 没有在线执行者是**外部条件**（Agent 关机、daemon 掉线）→ 不计 stall，
+      只设一个短退避（默认 10 分钟），等 Agent 上线后由看门狗/心跳自动续上。
+      这样循环能撑过一整夜，而不是 2 次「没人接单」就被判 STALLED。
+    """
+    import os
+    from datetime import timedelta
+    try:
+        wait_seconds = int(os.getenv('GOAL_LOOP_AWAIT_EXECUTOR_SECONDS', '') or 600)
+    except ValueError:
+        wait_seconds = 600
+    loop.last_error = 'awaiting_online_executor: 没有在线执行者，等待 Agent 上线后继续'
+    loop.retry_after = naive_utc_now() + timedelta(seconds=max(60, wait_seconds))
+    db.session.commit()
+    return {
+        'advanced': False,
+        'reason': 'awaiting_executor',
+        'step': step.get('title') if isinstance(step, dict) else None,
+        'retry_after': loop.retry_after.isoformat(),
+    }
+
+
 def maybe_advance(loop_id, trigger_task_id=None, _chain_depth=0) -> dict:
     """推进一次循环（幂等、并发安全）。返回 {advanced: bool, reason: str}。
 
@@ -162,6 +188,8 @@ def _advance_locked(loop_id, trigger_task_id=None, _chain_depth=0) -> dict:
         maybe_compress(loop)
         step = plan[plan_index]
         executor = pick_executor(loop, step)
+        if executor is None:
+            return _await_executor(loop, step)
         task = create_round_task(loop, step, executor)
         loop.plan_index = plan_index + 1
         loop.last_task_id = task.id
@@ -226,6 +254,8 @@ def _advance_locked(loop_id, trigger_task_id=None, _chain_depth=0) -> dict:
         maybe_compress(loop)
         step = loop.plan[loop.plan_index]
         executor = pick_executor(loop, step)
+        if executor is None:
+            return _await_executor(loop, step)
         task = create_round_task(loop, step, executor)
         loop.plan_index += 1
         loop.stall_count = 0

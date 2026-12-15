@@ -30,10 +30,15 @@ class GitHubClientError(Exception):
 
 
 class GitHubClient:
-    """最小 GitHub REST 客户端（token 认证）。"""
+    """最小 GitHub REST 客户端（token 认证）。
 
-    def __init__(self, token: Optional[str]):
+    `api_base` 缺省取部署级 GITHUB_API_BASE 环境变量，再回退公网 API；
+    GitHub Enterprise / GitHub 兼容服务（如本地测试桩）可指向自己的地址。
+    """
+
+    def __init__(self, token: Optional[str], api_base: Optional[str] = None):
         self.token = token
+        self.api_base = (api_base or os.environ.get('GITHUB_API_BASE') or GITHUB_API_BASE).rstrip('/')
 
     def _headers(self):
         headers = {
@@ -45,7 +50,7 @@ class GitHubClient:
         return headers
 
     def _request(self, method: str, path: str, payload=None, params=None) -> Tuple[int, dict]:
-        url = path if path.startswith('http') else f'{GITHUB_API_BASE}{path}'
+        url = path if path.startswith('http') else f'{self.api_base}{path}'
         try:
             resp = requests.request(
                 method, url, json=payload, params=params,

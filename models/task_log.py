@@ -7,6 +7,11 @@ from sqlalchemy import Column, BigInteger, String, Text, Enum, Integer, ForeignK
 from sqlalchemy.orm import relationship, backref
 from .base import BaseModel
 
+# task_logs.id 的父引用列类型。BaseModel.id 是 Integer，而 parent_id 必须与
+# tasks.id 一样支持 BIGINT：在 MySQL 上把父列钉成 BIGINT，SQLite 仍用 INTEGER
+# 以满足自增主键语义。两列必须同宽，否则 MySQL 建表报 3780。
+_BIGINT_PK = BigInteger().with_variant(Integer, 'sqlite')
+
 
 class TaskLogActorType(enum.Enum):
     """日志记录者类型"""
@@ -21,6 +26,7 @@ class TaskLog(BaseModel):
 
     __tablename__ = 'task_logs'
 
+    id = Column(_BIGINT_PK, primary_key=True, autoincrement=True, comment='主键ID')
     task_id = Column(BigInteger, ForeignKey('tasks.id'), nullable=False, index=True, comment='任务ID')
     actor_type = Column(Enum(TaskLogActorType), nullable=False, comment='记录者类型')
     actor_user_id = Column(Integer, ForeignKey('users.id'), nullable=True, index=True, comment='记录者用户ID')

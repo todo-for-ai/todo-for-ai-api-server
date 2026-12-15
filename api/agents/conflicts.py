@@ -35,7 +35,9 @@ from ._shared import (
     flush_sse_notifications,
     parse_enum,
     get_request_args,
+    get_pagination_args,
     paginate_query,
+    validate_json_request,
 )
 
 @agents_bp.route("/conflicts/sandbox-correlation", methods=["GET"])
@@ -350,9 +352,9 @@ def list_conflicts():
             ConflictStatus.DETECTED, ConflictStatus.ACKNOWLEDGED, ConflictStatus.RESOLVING
         ]))
     q = q.order_by(AgentConflict.created_at.desc())
-    page, per_page, pag = paginate_query(q, default_per_page=20)
-    items = [c.to_dict() for c in pag.items]
-    return ApiResponse.success({"items": items, **page}).to_response()
+    page, per_page = get_pagination_args(default_per_page=20)
+    result = paginate_query(q, page, per_page)
+    return ApiResponse.success(result).to_response()
 
 
 @agents_bp.route("/conflicts/<int:conflict_id>", methods=["GET"])

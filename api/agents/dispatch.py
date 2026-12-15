@@ -9,6 +9,11 @@ from sqlalchemy import func
 
 from ._shared import (
     agents_bp,
+    get_owned_agent_or_response,
+    AgentKind,
+    DISPATCH_PREVIEW_CANDIDATE_LIMIT,
+    Notification,
+    score_task_for_agent,
     ApiResponse,
     get_current_user,
     unified_auth_required,
@@ -42,6 +47,8 @@ from ._shared import (
     serialize_dispatch_candidate,
     create_assignment_with_run,
 )
+# 解释器在 _dispatch_helpers 里（不在 _shared）：按需导入避免 _shared 膨胀
+from ._dispatch_helpers import explain_unmatched_task
 
 @agents_bp.route("/<int:agent_id>/dispatch/policy", methods=["GET"])
 @unified_auth_required
@@ -172,20 +179,24 @@ def preview_dispatch_tasks(agent_id):
 
         scored = []
         candidates_by_task = {}
+        all_scores_by_task = {}   # 不做能力过滤的全量评分（解释能力缺口用）
         for task in tasks:
             task_candidates = []
+            all_scores = []
             for worker in workers:
                 match = (
                     score_task_for_agent(task, worker)
                     if match_capabilities
                     else {"score": 0, "matched_capabilities": [], "matched_tags": [], "matched_text": [], "missing_required": []}
                 )
+                all_scores.append((worker, match))
                 if not require_capability_match or match["score"] > 0:
                     task_candidates.append((worker, match))
                     scored.append((task, worker, match))
 
             task_candidates.sort(key=lambda item: -item[1]["score"])
             candidates_by_task[task.id] = task_candidates
+            all_scores_by_task[task.id] = all_scores
             result["task_candidates"].append(
                 {
                     "task": task.to_dict(include_project=True),
@@ -221,11 +232,13 @@ def preview_dispatch_tasks(agent_id):
                 continue
             candidates = candidates_by_task.get(task.id, [])
             reason = "no_matching_agent" if not candidates else "agent_capacity_exhausted"
+            explanation = explain_unmatched_task(
+                task, reason, candidates, all_agents=workers,
+                all_matches=all_scores_by_task.get(task.id))
             result["unmatched_tasks"].append(
                 {
                     "task": task.to_dict(include_project=True),
-                    "reason": reason,
-                    "candidate_count": len(candidates),
+                    **explanation,
                     "best_candidate": (
                         serialize_dispatch_candidate(candidates[0][0], candidates[0][1], match_capabilities)
                         if candidates else None
@@ -384,6 +397,16 @@ def dispatch_tasks(agent_id):
 
         result["summary"]["dispatched"] = len(result["assignments"])
         result["summary"]["skipped_no_match"] = max(0, len(tasks) - len(used_tasks))
+        # 未派出的任务给出原因摘要，避免「点了派发但什么都没有发生」的困惑
+        if result["summary"]["skipped_no_match"]:
+            result["unmatched_tasks"] = [
+                {
+                    "task": t.to_dict(include_project=True),
+                    **explain_unmatched_task(
+                        t, "no_matching_agent", [], all_agents=workers),
+                }
+                for t in tasks if t.id not in used_tasks
+            ][:20]
 
         db.session.commit()
         flush_sse_notifications()

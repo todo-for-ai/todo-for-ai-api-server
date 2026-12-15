@@ -7,7 +7,7 @@ from __future__ import annotations  # Py3.9 兼容 PEP 604 类型注解
 from datetime import datetime, timedelta
 
 from flask import request
-from sqlalchemy import func
+from sqlalchemy import case, func
 
 from ._shared import (
     agents_bp,
@@ -31,6 +31,9 @@ from ._shared import (
     CrossProjectAgent,
     AgentConflict,
     SandboxViolation,
+    AuditLog,
+    AgentReputation,
+    AgentExperience,
     get_request_args,
     paginate_query,
     parse_enum,
@@ -38,6 +41,40 @@ from ._shared import (
     LEASED_EXECUTION_STATES,
     HUMAN_BLOCKING_ASSIGNMENT_STATES,
 )
+
+def _hourly_group_expr(dialect_name, column):
+    """返回「按小时截断」的 SQL 分组表达式，按方言适配。"""
+    if dialect_name == "sqlite":
+        return func.strftime("%Y-%m-%d %H:00", column)
+    if dialect_name in ("postgresql", "postgres"):
+        return func.date_trunc("hour", column)
+    # mysql / mariadb 及其它默认按 MySQL 语法
+    return func.date_format(column, "%Y-%m-%d %H:00")
+
+
+def _hourly_assignment_trend(agent_id, since):
+    """某 Agent 窗口内按小时的分配量趋势；方言不匹配时返回空列表。"""
+    dialect = db.session.bind.dialect.name if db.session.bind is not None else "mysql"
+    try:
+        group_expr = _hourly_group_expr(dialect, TaskAssignment.created_at)
+        rows = (
+            db.session.query(
+                group_expr.label("hour"),
+                func.count(TaskAssignment.id).label("count"),
+            )
+            .filter(
+                TaskAssignment.agent_id == agent_id,
+                TaskAssignment.created_at >= since,
+            )
+            .group_by(group_expr)
+            .order_by("hour")
+            .all()
+        )
+    except Exception:  # noqa: BLE001 - 趋势是展示信息，不阻断监控接口
+        db.session.rollback()
+        return []
+    return [{"hour": str(h), "count": c} for h, c in rows]
+
 
 @agents_bp.route("/dashboard/metrics", methods=["GET"])
 @unified_auth_required
@@ -354,42 +391,11 @@ def agent_monitor():
                 agent_id=agent.id, is_shared=True, is_valid=True,
             ).count()
 
-            # Hourly activity trend (assignments created/completed per hour)
-            from sqlalchemy import func as sa_func
-            hourly_activity = (
-                db.session.query(
-                    sa_func.strftime("%Y-%m-%d %H:00", TaskAssignment.created_at).label("hour"),
-                    sa_func.count(TaskAssignment.id).label("count"),
-                )
-                .filter(
-                    TaskAssignment.agent_id == agent.id,
-                    TaskAssignment.created_at >= since,
-                )
-                .group_by(sa_func.strftime("%Y-%m-%d %H:00", TaskAssignment.created_at))
-                .order_by("hour")
-                .all()
-            )
+            # Hourly activity trend (assignments created per hour)。
+            # 按方言选分组表达式：MySQL 无 strftime/date_trunc，用 DATE_FORMAT。
+            hourly_activity = _hourly_assignment_trend(agent.id, since)
 
-            # SQLite compatibility: try strfttime, fall back to date_trunc for PostgreSQL
-            if not hourly_activity:
-                try:
-                    hourly_activity = (
-                        db.session.query(
-                            sa_func.date_trunc("hour", TaskAssignment.created_at).label("hour"),
-                            sa_func.count(TaskAssignment.id).label("count"),
-                        )
-                        .filter(
-                            TaskAssignment.agent_id == agent.id,
-                            TaskAssignment.created_at >= since,
-                        )
-                        .group_by(sa_func.date_trunc("hour", TaskAssignment.created_at))
-                        .order_by("hour")
-                        .all()
-                    )
-                except Exception:
-                    hourly_activity = []
-
-            trend = [{"hour": str(h), "count": c} for h, c in hourly_activity]
+            trend = hourly_activity
 
             # Cross-project access
             cross_projects = CrossProjectAgent.get_active_for_agent(agent.id)

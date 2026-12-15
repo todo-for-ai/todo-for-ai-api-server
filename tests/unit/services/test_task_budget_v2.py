@@ -315,6 +315,47 @@ class TestLiveDefectRegressions:
         db.session.commit()
         assert 85 <= attempts_seconds(task.id) <= 95
 
+    def test_orphan_open_attempt_not_counted_when_other_attempt_is_live(self, env):
+        """LIVE 实测缺陷（2026-12-16）：历史孤儿 attempt 不得随新租约一起计时。
+
+        场景：提交被预算门 409 拒绝 / daemon 崩溃，留下多个 ended_at=NULL 的
+        ACTIVE attempt（各自租约早已过期）；之后新 attempt 拿到活跃租约。
+        旧实现用「任务级只要有任意活跃租约」判定，把全部孤儿行都按 now 计时，
+        任务几十秒即判「时长超支」→ failed → REVIEW → 重派 → 无限循环
+        （实测每轮 5s、攒下 83 个 attempt、1 个任务被重派 40+ 次）。
+        """
+        from datetime import datetime, timedelta
+        from models import AgentTaskAttempt, AgentTaskAttemptState, AgentTaskLease
+        from services.task_budget_service import attempts_seconds
+
+        task = _task(env)
+        agent = Agent(name="a4", workspace_id=env["org"].id, owner_id=env["user"].id,
+                      creator_user_id=env["user"].id)
+        db.session.add(agent)
+        db.session.commit()
+        now = datetime.utcnow()
+        # 40 分钟前开始的孤儿 attempt：租约已过期，ended_at 永远为空
+        db.session.add(AgentTaskAttempt(
+            attempt_id='att-orphan', task_id=task.id, agent_id=agent.id,
+            workspace_id=env["org"].id, state=AgentTaskAttemptState.ACTIVE,
+            lease_id='lea-orphan', started_at=now - timedelta(minutes=40)))
+        db.session.add(AgentTaskLease(
+            task_id=task.id, attempt_id='att-orphan', lease_id='lea-orphan',
+            agent_id=agent.id, workspace_id=env["org"].id, active=False,
+            expires_at=now - timedelta(minutes=39), version=1, created_by='test'))
+        # 新 attempt：租约活跃，只跑了 10 秒
+        db.session.add(AgentTaskAttempt(
+            attempt_id='att-fresh', task_id=task.id, agent_id=agent.id,
+            workspace_id=env["org"].id, state=AgentTaskAttemptState.ACTIVE,
+            lease_id='lea-fresh', started_at=now - timedelta(seconds=10)))
+        db.session.add(AgentTaskLease(
+            task_id=task.id, attempt_id='att-fresh', lease_id='lea-fresh',
+            agent_id=agent.id, workspace_id=env["org"].id, active=True,
+            expires_at=now + timedelta(minutes=5), version=1, created_by='test'))
+        db.session.commit()
+        # 只算新 attempt 的 10 秒；孤儿行不得计时（旧实现会得到 ~2400s）
+        assert 5 <= attempts_seconds(task.id) <= 15
+
     def test_pull_skips_over_budget_stop_task(self, env):
         from api.agent_runtime_pull import _task_budget_exhausted
         task = _task(env, budget={"tokens_max": 100, "on_overrun": 'stop'})

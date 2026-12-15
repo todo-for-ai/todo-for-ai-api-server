@@ -19,6 +19,7 @@ from ._shared import (
     TaskAssignmentState,
     get_request_args,
     paginate_query,
+    AuditLog,
 )
 
 @agents_bp.route("/<int:agent_id>/reputation", methods=["GET"])

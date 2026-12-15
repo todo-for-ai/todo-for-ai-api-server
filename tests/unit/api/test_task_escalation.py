@@ -169,7 +169,10 @@ def test_owner_id_none_escalates_all_owners(db_session):
     t2 = _make_task(db_session, p2, priority="LOW")
 
     escalated = escalate_overdue_tasks(owner_id=None)
-    assert sorted(escalated) == sorted([t1.id, t2.id])
+    # owner_id=None 会把库里所有逾期未终态任务一起升级；会话级共享内存库里
+    # 可能残留其它用例的行，因此只断言本用例的两个任务被覆盖（原 == 断言
+    # 依赖执行顺序，单独跑绿、全量跑红）。
+    assert {t1.id, t2.id} <= set(escalated)
 
 
 def test_no_commit_when_nothing_escalated(db_session):
