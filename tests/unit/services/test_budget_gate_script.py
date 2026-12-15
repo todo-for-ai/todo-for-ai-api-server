@@ -67,6 +67,23 @@ class TestBudgetGateItself:
         finally:
             shutil.copy(backup, manifest)
 
+    def test_gate_fails_when_os_isolation_unwired(self, tmp_path):
+        """拆掉 CLI 降权接入 → 门禁必须 FAIL（Agent 会以 daemon 权限运行）。"""
+        cli = RUNTIME / "src" / "runtime" / "cli_engines.py"
+        if not cli.exists():
+            pytest.skip("runtime 未检出")
+        backup = tmp_path / "cli_iso_backup.py"
+        shutil.copy(cli, backup)
+        try:
+            src = cli.read_text()
+            cli.write_text(src.replace(
+                "priv_kwargs = subprocess_privilege_kwargs()", "priv_kwargs = {}"))
+            proc = _run_gate()
+            assert proc.returncode == 1, proc.stdout
+            assert "isolation.cli" in proc.stdout
+        finally:
+            shutil.copy(backup, cli)
+
     def test_gate_fails_when_done_gate_removed(self, tmp_path):
         commit = API / "api" / "agent_runtime_commit.py"
         if not commit.exists():
