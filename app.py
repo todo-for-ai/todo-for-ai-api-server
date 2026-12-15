@@ -42,6 +42,14 @@ def create_app(config_name=None):
     from api.agent_runtime_websocket import AgentRuntimeNamespace
     from api.user_websocket import UserNamespace
     socketio.on_namespace(AgentRuntimeNamespace())
+    # 把 WS 在线判定注入 services 层（分层约束：services 不静态 import api）。
+    # 这样自主循环的「等待执行者」能即时感知连接，而不是只靠心跳新鲜度。
+    try:
+        from services.agent_presence import register_connection_checker
+        from api.agent_runtime_websocket import is_agent_connected
+        register_connection_checker(is_agent_connected)
+    except Exception:  # noqa: BLE001 — 钩子注册失败不影响启动
+        pass
     socketio.on_namespace(UserNamespace())
 
     # 初始化配置
@@ -228,6 +236,7 @@ def register_blueprints(app):
     from api.github_app import github_app_bp
     from api.goals import goals_bp
     from api.budgets import budgets_bp
+    from api.agent_budget_approval import budget_approval_bp
     from api.knowledge_curation import knowledge_curation_bp
     from api.insight_actions import insight_actions_bp
     from api.marketplace import marketplace_bp
@@ -237,6 +246,8 @@ def register_blueprints(app):
     from api.webhooks import webhooks_bp
     from api.deploy_check import deploy_check_bp
     from api.system_monitor import system_monitor_bp
+    from api.execution_nodes import execution_nodes_bp
+    from api.federation import federation_bp
 
     app.register_blueprint(auth_bp, url_prefix='/todo-for-ai/api/v1/auth')
     app.register_blueprint(memory_bp, url_prefix='/todo-for-ai/api/v1/memory')
@@ -265,6 +276,17 @@ def register_blueprints(app):
     app.register_blueprint(agent_runtime_auth_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(agent_runtime_pull_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(agent_runtime_commit_bp, url_prefix='/todo-for-ai/api/v1')
+    # Agent 游标拉取任务聊天：daemon 侧路径为 /agent/tasks/<id>/chat，
+    # 而路由定义在 tasks_bp 的 /agent/<id>/chat（前缀 tasks 后是 /tasks/agent/<id>/chat）。
+    # 真实 runtime 每次 attempt 都 404，交互式会话的「用户留言注入」随之失效。
+    # 兼容别名校验通过后统一转发到同一视图函数（tasks_bp 视图允许被复用）。
+    from api.tasks.routes_agent_chat import get_agent_chat as _get_agent_chat_view
+    app.add_url_rule(
+        '/todo-for-ai/api/v1/agent/tasks/<int:task_id>/chat',
+        endpoint='agent_task_chat_alias',
+        view_func=_get_agent_chat_view,
+        methods=['GET'],
+    )
     app.register_blueprint(agent_runtime_grants_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(agent_runtime_interactions_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(agent_runtime_mgmt_bp, url_prefix='/todo-for-ai/api/v1')
@@ -296,6 +318,7 @@ def register_blueprints(app):
     app.register_blueprint(github_app_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(goals_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(budgets_bp, url_prefix='/todo-for-ai/api/v1')
+    app.register_blueprint(budget_approval_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(knowledge_curation_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(insight_actions_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(marketplace_bp, url_prefix='/todo-for-ai/api/v1')
@@ -305,6 +328,8 @@ def register_blueprints(app):
     app.register_blueprint(webhooks_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(deploy_check_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(system_monitor_bp, url_prefix='/todo-for-ai/api/v1')
+    app.register_blueprint(execution_nodes_bp, url_prefix='/todo-for-ai/api/v1')
+    app.register_blueprint(federation_bp, url_prefix='/todo-for-ai/api/v1')
 
 
 
@@ -390,29 +415,41 @@ if os.environ.get('FLASK_ENV') != 'testing':
         start_dashboard_cache_prewarm(app)
     print('✅ 数据库表已创建/更新')
 
-# Start the built-in orchestrator scheduler if enabled (ORCHESTRATOR_ENABLED=true)
-try:
-    from core.orchestrator_scheduler import start_scheduler
-    if start_scheduler(app):
-        print('🧭 全局协作编排调度器已启动')
-except Exception as _e:
-    print(f'⚠️ 编排调度器启动失败: {_e}')
 
-# Start the GoalLoop multi-day watchdog if enabled (GOAL_LOOP_WATCHDOG_ENABLED=true)
-try:
-    from core.goal_loop_watchdog import start_goal_loop_watchdog
-    if start_goal_loop_watchdog(app):
-        print('🐕 目标循环看门狗已启动（多日续航巡检）')
-except Exception as _e:
-    print(f'⚠️ 目标循环看门狗启动失败: {_e}')
+def _start_background_schedulers(flask_app):
+    """启动可选的后台调度器（未显式启用时各自直接返回）。
 
-# Start the Agent cron trigger scheduler if enabled (AGENT_CRON_SCHEDULER_ENABLED=true)
-try:
-    from core.agent_cron_scheduler import start_scheduler as start_agent_cron_scheduler
-    if start_agent_cron_scheduler(app):
-        print('⏰ Agent 定时触发调度器已启动（cron 触发/定时建任务）')
-except Exception as _e:
-    print(f'⚠️ Agent 定时触发调度器启动失败: {_e}')
+    仅在模块级 app 存在时调用；testing 模式下 create_app 由用例自行调，
+    不存在模块级 app，不应触发调度器（原实现会在测试里刷三条
+    `name 'app' is not defined` 告警）。
+    """
+    # Start the built-in orchestrator scheduler if enabled (ORCHESTRATOR_ENABLED=true)
+    try:
+        from core.orchestrator_scheduler import start_scheduler
+        if start_scheduler(flask_app):
+            print('🧭 全局协作编排调度器已启动')
+    except Exception as _e:
+        print(f'⚠️ 编排调度器启动失败: {_e}')
+
+    # Start the GoalLoop multi-day watchdog if enabled (GOAL_LOOP_WATCHDOG_ENABLED=true)
+    try:
+        from core.goal_loop_watchdog import start_goal_loop_watchdog
+        if start_goal_loop_watchdog(flask_app):
+            print('🐕 目标循环看门狗已启动（多日续航巡检）')
+    except Exception as _e:
+        print(f'⚠️ 目标循环看门狗启动失败: {_e}')
+
+    # Start the Agent cron trigger scheduler if enabled (AGENT_CRON_SCHEDULER_ENABLED=true)
+    try:
+        from core.agent_cron_scheduler import start_scheduler as start_agent_cron_scheduler
+        if start_agent_cron_scheduler(flask_app):
+            print('⏰ Agent 定时触发调度器已启动（cron 触发/定时建任务）')
+    except Exception as _e:
+        print(f'⚠️ Agent 定时触发调度器启动失败: {_e}')
+
+
+if 'app' in globals():
+    _start_background_schedulers(app)
 
 # 云端 Agent Pod 回源地址（Pod → 平台 API）：默认公网地址，
 # 本地/内网部署用 API_BASE_URL 环境变量覆盖（如 http://host.docker.internal:50110/...）

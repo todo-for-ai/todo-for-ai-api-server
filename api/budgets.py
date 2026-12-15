@@ -274,3 +274,22 @@ def budget_usage(workspace_id: int, budget_id: int):
     violations = check_budgets(workspace_id, agent_id=budget.agent_id, project_id=budget.project_id)
     data['violating'] = any(v.get('budget_id') == budget.id for v in violations)
     return ApiResponse.success(data=data).to_response()
+
+
+@budgets_bp.route('/workspaces/<int:workspace_id>/budgets/metrics', methods=['GET'])
+@unified_auth_required
+def workspace_budget_metrics(workspace_id: int):
+    """工作区预算治理指标：设置预算任务数、超支/未达下限数、平均用量比、
+    强制等级分布（护栏「0 静默超支」的观测面）。"""
+    user = get_current_user()
+    workspace, not_found = get_workspace_or_404(workspace_id)
+    if not_found:
+        return not_found
+    access_err = ensure_workspace_access(user, workspace)
+    if access_err:
+        return access_err
+
+    from services.task_budget_service import workspace_budget_metrics as _metrics
+    return ApiResponse.success(
+        data=_metrics(workspace_id), message='Workspace budget metrics'
+    ).to_response()

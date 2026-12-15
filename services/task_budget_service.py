@@ -301,3 +301,63 @@ def record_budget_report(task: Task, agent, tokens_used: int, seconds_used: int,
         'risk_score': 20 if status['overrun'] else 0,
     }
     return status
+
+
+def workspace_budget_metrics(workspace_id: int, now=None) -> Dict[str, Any]:
+    """工作区预算治理指标（BUDGET_CONTROL_DESIGN §5 P3 / 护栏「0 静默超支」）。
+
+    聚合工作区内**设置了任务预算**的任务：
+    - tasks_with_budget / overran / underflow 任务数；
+    - avg_usage_ratio：tokens 用量的分布（仅计有 tokens_max 的任务）；
+    - enforcement 分布：metered/enforced/observed/unverified 各多少——
+      让人看见「哪些任务的预算只是事后可观测」。
+    """
+    from models import Project
+
+    now = now or datetime.utcnow()
+    project_ids = [row[0] for row in db.session.query(Project.id).filter_by(
+        organization_id=int(workspace_id)).limit(5000).all()]
+    if not project_ids:
+        return {
+            'tasks_with_budget': 0, 'overran': 0, 'underflow': 0,
+            'avg_usage_ratio': None, 'enforcement': {}, 'sampled': 0,
+        }
+    tasks = (
+        Task.query
+        .filter(Task.project_id.in_(project_ids))
+        .filter(Task.budget.isnot(None))
+        .limit(2000)
+        .all()
+    )
+    overran = underflow = 0
+    ratio_sum = 0.0
+    ratio_count = 0
+    enforcement_counts: Dict[str, int] = {}
+    for task in tasks:
+        try:
+            status = get_task_budget_status(task, now=now)
+        except Exception:  # noqa: BLE001 - 单个任务聚合失败不拖垮整体指标
+            continue
+        if status.get('overrun'):
+            overran += 1
+        if status.get('underflow'):
+            underflow += 1
+        ratio = (status.get('usage_ratio') or {}).get('tokens')
+        if ratio is not None:
+            ratio_sum += float(ratio)
+            ratio_count += 1
+        # 指标统计「实际生效的等级」；被降级的会在 degraded 里可见
+        level = status.get('enforcement') or 'unverified'
+        enforcement_counts[level] = enforcement_counts.get(level, 0) + 1
+        if status.get('degraded'):
+            degraded = enforcement_counts.setdefault('degraded', 0)
+            enforcement_counts['degraded'] = degraded + 1
+    return {
+        'tasks_with_budget': len(tasks),
+        'overran': overran,
+        'underflow': underflow,
+        'avg_usage_ratio': round(ratio_sum / ratio_count, 4) if ratio_count else None,
+        'enforcement': enforcement_counts,
+        'sampled': len(tasks),
+        'generated_at': now.isoformat(),
+    }
