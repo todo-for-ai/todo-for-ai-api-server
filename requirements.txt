@@ -46,7 +46,10 @@ pytest-cov==4.1.0
 # bcrypt==4.1.2
 # Pillow>=10.0.0
 # pydantic==2.5.0
-# structlog==23.2.0
+# structlog 是运行时硬依赖：api/ 与 services/ 下 66 处直接 import structlog
+# （commit / auto_pr / workflow 等），曾被误注释为「可选」，导致干净环境
+# 一 import 就 ModuleNotFoundError（CI 长期红的原因之一）。
+structlog>=23.2.0
 # Flask-Caching==2.1.0
 # flasgger==0.9.7.1
 # Flask-Mail==0.9.1
