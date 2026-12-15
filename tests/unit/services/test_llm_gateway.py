@@ -260,3 +260,42 @@ class TestGatewayOverBudgetEndToEnd:
         assert body['error']['type'] == 'budget_exceeded'
         # 超支被拒时不接触上游（上游地址是死端口也能 402 而不是 502）
         assert len(LlmCallMetric.query.filter_by(task_id=task.id, engine='gateway').all()) == 1
+
+
+class TestGatewayBreaker:
+    """熔断：连续上游故障后快速失败，避免每个请求等满超时。"""
+
+    def test_breaker_opens_after_threshold(self):
+        gw.breaker_reset()
+        for _ in range(gw.BREAKER_FAILURE_THRESHOLD):
+            gw.breaker_record_failure()
+        assert gw.breaker_open() is True
+
+    def test_breaker_success_resets(self):
+        gw.breaker_reset()
+        gw.breaker_record_failure()
+        gw.breaker_record_success()
+        assert gw.breaker_open() is False
+
+    def test_breaker_open_returns_503_fast(self, env, client, monkeypatch):
+        monkeypatch.setenv('LLM_GATEWAY_UPSTREAM_BASE_URL', 'http://127.0.0.1:1')
+        monkeypatch.setenv('LLM_GATEWAY_UPSTREAM_AUTH_TOKEN', 'up')
+        task = _task(env)
+        row, raw = _token(env, task)
+        gw.breaker_reset()
+        for _ in range(gw.BREAKER_FAILURE_THRESHOLD):
+            gw.breaker_record_failure()
+        resp = client.post(f"{BASE}/llm-gateway/v1/messages",
+                           headers={"Authorization": f"Bearer {raw}"},
+                           json={"model": "m", "messages": []})
+        assert resp.status_code == 503
+        assert resp.get_json()['error']['type'] == 'gateway_breaker_open'
+        gw.breaker_reset()
+
+    def test_status_exposes_breaker(self, env, client):
+        from flask_jwt_extended import create_access_token
+        gw.breaker_reset()
+        headers = {"Authorization": f"Bearer {create_access_token(identity=str(env['user'].id))}"}
+        resp = client.get(f"{BASE}/workspaces/{env['org'].id}/llm-gateway/status",
+                          headers=headers)
+        assert resp.get_json()['data']['breaker_open'] is False

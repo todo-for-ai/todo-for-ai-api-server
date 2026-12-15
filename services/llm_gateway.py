@@ -32,6 +32,47 @@ logger = structlog.get_logger()
 
 BUDGET_METRIC_RESOURCE = 'tokens'
 
+# ── 熔断（BREAKER）：连续上游故障后短期快速失败，避免每个请求都等满超时。
+# 这是**可用性**保护：网关挂掉时任务本来就会 fail-open 到 enforce 降级，
+# 但让每个请求卡 5 分钟超时同样是事故。熔断窗口内直接 503 快速失败。
+_BREAKER_LOCK = __import__('threading').Lock()
+_BREAKER_STATE = {
+    'failures': 0,
+    'open_until': 0.0,
+}
+BREAKER_FAILURE_THRESHOLD = 3
+BREAKER_OPEN_SECONDS = 30
+
+
+def breaker_open() -> bool:
+    """熔断是否处于打开状态（快速失败窗口）。"""
+    return _BREAKER_STATE['open_until'] > time.time()
+
+
+def breaker_record_success() -> None:
+    with _BREAKER_LOCK:
+        _BREAKER_STATE['failures'] = 0
+        _BREAKER_STATE['open_until'] = 0.0
+
+
+def breaker_record_failure() -> None:
+    with _BREAKER_LOCK:
+        _BREAKER_STATE['failures'] += 1
+        if _BREAKER_STATE['failures'] >= BREAKER_FAILURE_THRESHOLD:
+            _BREAKER_STATE['open_until'] = time.time() + BREAKER_OPEN_SECONDS
+            logger.warning(
+                'llm_gateway.breaker_open',
+                failures=_BREAKER_STATE['failures'],
+                open_seconds=BREAKER_OPEN_SECONDS,
+            )
+
+
+def breaker_reset() -> None:
+    """测试/运维用：清空熔断状态。"""
+    with _BREAKER_LOCK:
+        _BREAKER_STATE['failures'] = 0
+        _BREAKER_STATE['open_until'] = 0.0
+
 
 def _env(name: str, default: str = '') -> str:
     return str(os.environ.get(name, default) or '').strip()
@@ -225,8 +266,7 @@ def forward(path: str, body: Any, client_headers: Dict[str, str]):
         stream=False,
     )
     elapsed_ms = int((time.monotonic() - started) * 1000)
-    out_headers = {
-        'Content-Type': resp.headers.get('Content-Type', 'application/json'),
+    out_headers = {        'Content-Type': resp.headers.get('Content-Type', 'application/json'),
     }
     # usage 需要从响应体里取；同时把原始字节回给客户端
     return resp.status_code, out_headers, resp.content, elapsed_ms, resp.text

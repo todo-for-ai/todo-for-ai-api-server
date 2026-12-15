@@ -85,11 +85,17 @@ def gateway_messages():
         return Response(json.dumps(blocked), status=402, mimetype='application/json')
 
     client_headers = {k.lower(): v for k, v in request.headers.items()}
+    # 熔断打开：上游刚连续故障，快速失败（不排队等满超时）。
+    # 仍属 fail-open 语义：调用方拿到 503 可以立即重试/降级，而不是卡住。
+    if gw.breaker_open():
+        return _json_error(503, 'gateway_breaker_open',
+                           'LLM gateway temporarily unavailable (upstream circuit open)')
     started = time.monotonic()
     try:
         status_code, out_headers, content, elapsed_ms, text = gw.forward(
             '/v1/messages', body, client_headers)
     except Exception as exc:  # noqa: BLE001 - fail-open：上游故障不阻断任务
+        gw.breaker_record_failure()
         logger_msg = f'LLM gateway upstream error: {exc}'
         gw.apply_usage(token_row, {}, model=model, status='failed',
                        duration_ms=int((time.monotonic() - started) * 1000),
@@ -108,10 +114,12 @@ def gateway_messages():
     except (ValueError, TypeError):
         usage = {}
     if status_code >= 500:
+        gw.breaker_record_failure()
         gw.apply_usage(token_row, usage, model=model, status='failed',
                        duration_ms=elapsed_ms, error_code='GATEWAY_UPSTREAM_5XX',
                        error_message=text[:500])
     else:
+        gw.breaker_record_success()
         gw.apply_usage(token_row, usage, model=model, status='success',
                        duration_ms=elapsed_ms)
 
@@ -176,4 +184,6 @@ def gateway_status(workspace_id: int):
         'upstream_base_url': config['base_url'] or None,
         'auth_token_configured': bool(config['auth_token']),
         'api_key_configured': bool(config['api_key']),
+        # 熔断状态：上游连续故障时网关会快速失败（fail-open + 快速退出）
+        'breaker_open': __import__('services.llm_gateway', fromlist=['breaker_open']).breaker_open(),
     }, 'LLM gateway status').to_response()
