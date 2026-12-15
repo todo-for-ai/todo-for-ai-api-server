@@ -27,6 +27,38 @@ from .base import OCCUPYING_PHASES, RuntimeProvider, normalize_runtime
 
 _PROVIDERS = {}
 
+# 后端 → provider 类（不实例化）。配额默认值只需读这类级常量，构造实例
+# 会连客户端/k8s 配置一起去初始化（无集群环境下必崩，见 G: 非 k8s 部署
+# 查看配额设置 500）。
+_PROVIDER_CLASSES = {
+    'k8s': ('services.agent_runtime_controller', 'AgentRuntimeController'),
+    'docker': ('services.runtime_env.docker_provider', 'DockerRuntimeProvider'),
+    'compose': ('services.runtime_env.compose_provider', 'ComposeRuntimeProvider'),
+    'baremetal': ('services.runtime_env.baremetal_provider', 'BaremetalRuntimeProvider'),
+    'remote': ('services.runtime_env.remote_provider', 'RemoteRuntimeProvider'),
+}
+
+
+def get_runtime_provider_class(kind=None):
+    """按 Config.RUNTIME_PROVIDER（或显式 kind）取后端 provider **类**。
+
+    与 get_runtime_provider 的区别：不实例化。只读类级常量
+    （MAX_PODS_PER_WORKSPACE / POD_IDLE_TIMEOUT_MINUTES 等）时用它，
+    避免在没有 k8s 的部署里为了读一个默认值就初始化 K8s 客户端。
+    """
+    import importlib
+
+    from core.config import Config
+
+    selected = (kind or getattr(Config, 'RUNTIME_PROVIDER', None) or 'k8s').strip().lower()
+    target = _PROVIDER_CLASSES.get(selected)
+    if not target:
+        raise ValueError(
+            f'Unknown RUNTIME_PROVIDER {selected!r} '
+            f'(supported: {" | ".join(_PROVIDER_CLASSES)})')
+    module_name, class_name = target
+    return getattr(importlib.import_module(module_name), class_name)
+
 
 def get_runtime_provider(kind=None):
     """按 Config.RUNTIME_PROVIDER（或显式 kind）取后端单例。"""
@@ -36,25 +68,12 @@ def get_runtime_provider(kind=None):
     if selected in _PROVIDERS:
         return _PROVIDERS[selected]
 
-    if selected == 'k8s':
-        from services.agent_runtime_controller import AgentRuntimeController
-        provider = AgentRuntimeController()
-    elif selected == 'docker':
-        from .docker_provider import DockerRuntimeProvider
-        provider = DockerRuntimeProvider()
-    elif selected == 'compose':
-        from .compose_provider import ComposeRuntimeProvider
-        provider = ComposeRuntimeProvider()
-    elif selected == 'baremetal':
-        from .baremetal_provider import BaremetalRuntimeProvider
-        provider = BaremetalRuntimeProvider()
-    elif selected == 'remote':
-        from .remote_provider import RemoteRuntimeProvider
-        provider = RemoteRuntimeProvider()
-    else:
+    if selected not in _PROVIDER_CLASSES:
         raise ValueError(
             f'Unknown RUNTIME_PROVIDER {selected!r} '
             '(supported: k8s | docker | compose | baremetal | remote)')
+
+    provider = get_runtime_provider_class(selected)()
 
     _PROVIDERS[selected] = provider
     return provider

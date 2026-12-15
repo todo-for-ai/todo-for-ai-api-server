@@ -224,7 +224,9 @@ def settings_controller(monkeypatch):
     from services.cloud_runtime import management
 
     controller = SimpleNamespace(MAX_PODS_PER_WORKSPACE=5, POD_IDLE_TIMEOUT_MINUTES=10)
-    monkeypatch.setattr(management, "get_runtime_provider", lambda: controller)
+    # 配额默认值来源已改为「provider 类」（不构造实例）：patch 同一个入口，
+    # 保持断言对默认值来源的替换语义不变。
+    monkeypatch.setattr(management, "get_runtime_provider_class", lambda *a, **k: controller)
     return controller
 
 

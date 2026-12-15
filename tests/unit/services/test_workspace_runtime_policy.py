@@ -248,7 +248,8 @@ class TestNoKubernetesEnvironment:
         def _boom(*_a, **_k):
             raise AssertionError("读取配额默认值不应构造 runtime provider")
 
-        # management 在自己的模块命名空间里 import 了它，patch 那一份
+        # 构造 provider 的入口；管理模块里还有 get_runtime_provider_class，
+        # 后者只解析类、不实例化——正是这里要用的那个。
         monkeypatch.setattr(management, "get_runtime_provider", _boom)
         from models import User, Organization
 
@@ -263,3 +264,19 @@ class TestNoKubernetesEnvironment:
         settings = management.get_runtime_settings(org.id)["settings"]
         assert settings["max_pods"] > 0
         assert settings["idle_timeout_minutes"] > 0
+
+    def test_provider_class_resolution_does_not_instantiate(self):
+        """get_runtime_provider_class 只解析类，任何后端都不会实例化。"""
+        from services.runtime_env import _PROVIDER_CLASSES, get_runtime_provider_class
+
+        for kind in _PROVIDER_CLASSES:
+            cls = get_runtime_provider_class(kind)
+            assert isinstance(cls, type)
+            # 类级常量必须可从类上直接读到（配额默认值来源）
+            assert cls.MAX_PODS_PER_WORKSPACE > 0
+            assert cls.POD_IDLE_TIMEOUT_MINUTES > 0
+
+    def test_unknown_provider_kind_raises(self):
+        from services.runtime_env import get_runtime_provider_class
+        with pytest.raises(ValueError):
+            get_runtime_provider_class('nope-not-a-backend')
