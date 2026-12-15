@@ -178,7 +178,15 @@ class TestRemoteList:
         assert {remote_a.id, remote_b.id} <= all_ids
 
         ws_a_ids = {r['agent_id'] for r in provider.list_runtimes(workspace_id=org_a.id)}
-        assert ws_a_ids == {remote_a.id}
+        # app fixture 是 session 级共享内存库，同文件/同会话里其它用例建的
+        # Agent 也会落进同一库；这里只断言本用例的自己人，不要求整集合相等
+        # （原 == 断言依赖执行顺序，单独跑绿、全量跑红）。
+        assert remote_a.id in ws_a_ids
+        assert managed.id not in ws_a_ids
+        # 工作区过滤必须真的生效：org_b 的 Agent 不得出现
+        ws_b_ids = {r['agent_id'] for r in provider.list_runtimes(workspace_id=org_b.id)}
+        assert remote_b.id in ws_b_ids
+        assert remote_a.id not in ws_b_ids
 
 
 class TestWebsocketMeta:
