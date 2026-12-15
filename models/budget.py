@@ -3,8 +3,11 @@
 
 按 Agent / 项目 / 工作区设置资源上限，任务派发与 AgentRun 创建路径强制校验：
 - resources:
-    tokens            - Token 用量（仅 workspace 级统计有效，数据源 AIRequestLog）
-    duration_minutes  - Agent 累计执行时长（数据源 agent_runs）
+    tokens            - Runtime 引擎 Token 累计（数据源 llm_call_metrics，G5 修复后
+                        agent/project/workspace 三级都可统计）
+    cost_usd          - Runtime 引擎成本（数据源 llm_call_metrics.cost_usd）
+    num_turns         - Runtime 引擎回合数（数据源 llm_call_metrics.num_turns）
+    duration_minutes  - 累计执行时长（agent_task_attempts + agent_runs）
     concurrent        - 并发执行数（即时值：active leases）
 - periods: total（不限起点）/ daily / weekly / monthly（周期滚动窗口）
 超限动作：写入 interaction_request 审批事件（budget_exceeded）+ 审计，
@@ -27,7 +30,7 @@ class Budget(BaseModel):
     )
 
     SCOPE_TYPES = ('agent', 'project', 'workspace')
-    RESOURCES = ('tokens', 'duration_minutes', 'concurrent')
+    RESOURCES = ('tokens', 'duration_minutes', 'concurrent', 'cost_usd', 'num_turns')
     PERIODS = ('total', 'daily', 'weekly', 'monthly')
 
     scope_type = Column(String(20), nullable=False, comment='范围类型: agent/project/workspace')

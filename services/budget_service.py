@@ -1,16 +1,21 @@
 """
-预算校验服务（P2.6）
+预算校验服务（P2.6 + BUDGET_CONTROL_DESIGN §1.2 G5）
 
-任务派发（agent_runtime_pull）与 AgentRun 创建（agent_trigger_engine）路径
-强制校验 Budget 上限；超限写入 interaction_request 审批事件（budget_exceeded）
-并记录审计，同一预算在同一周期内幂等告警一次。
+任务派发（agent_runtime_pull）、AgentRun 创建（agent_trigger_engine）、
+目标循环派发（goal_loop/dispatch）与 auto_assign 路径强制校验 Budget 上限；
+超限写入 interaction_request 审批事件（budget_exceeded）并审计。事件为
+「未决」时幂等不重复告警；事件被裁决后同周期再次超限会重新告警——
+工作区预算周期性超支不应一次之后就永久静默。
 
-用量数据源：
-- duration_minutes：agent_runs 的 started_at/ended_at 累计（周期窗口内）
-- concurrent：active 租约数（即时值，不受周期影响）
-- tokens：AIRequestLog 的 total_tokens 累计（仅 workspace 级统计：
-  AIRequestLog 目前只有 user 维度，agent/project 级 token 预算视为未跟踪，
-  校验时跳过并在结果中标注 not_tracked）
+用量数据源（G5 修复后）::
+
+    tokens / cost_usd / num_turns : llm_call_metrics（daemon 每次引擎真实调用
+        上报，按 workspace_id + agent_id/task_id 归属）。**这是 runtime 引擎
+        消耗的唯一可信来源**；ai_request_logs 只覆盖平台内 AI 功能。
+    duration_minutes : agent_task_attempts 与 agent_runs 行级累计。
+        runtime pull 路径建 attempt、不建 AgentRun——此前只按 agent_runs
+        聚合会让 runtime Agent 的时长预算永远为 0（G5 缺口）。
+    concurrent : 未过期的活跃租约数（即时值，不受周期影响）。
 """
 
 from datetime import datetime, timedelta
@@ -23,10 +28,14 @@ import structlog
 from models import (
     AgentRun,
     AgentRunState,
+    AgentTaskAttempt,
     AgentTaskEvent,
     AgentTaskLease,
     AIRequestLog,
     Budget,
+    LlmCallMetric,
+    Organization,
+    OrganizationMember,
     db,
 )
 
@@ -36,6 +45,42 @@ INTERACTION_REQUEST_EVENT_TYPE = 'interaction_request'
 CONCURRENT_STATES = (AgentRunState.QUEUED.value, AgentRunState.LEASED.value, AgentRunState.RUNNING.value)
 
 logger = structlog.get_logger()
+
+# cost_usd 预算的存储单位：Budget.limit_value 是整数列，存「分」（1/100 美元）。
+# API 面始终用美元（允许小数），转换只发生在存储层与比较层，前端零改动。
+COST_LIMIT_CENTS_PER_DOLLAR = 100
+
+
+def limit_in_usage_units(budget: Budget) -> float:
+    """把存储的 limit_value 转成「与 get_usage().used 同一单位」。
+
+    cost_usd：存储是分、用量是美元 → limit/100；
+    其它资源：原值。
+    """
+    value = budget.limit_value
+    if budget.resource == 'cost_usd':
+        try:
+            return float(value) / COST_LIMIT_CENTS_PER_DOLLAR
+        except (TypeError, ValueError):
+            return 0.0
+    return value
+
+
+def store_limit_from_usage_units(resource: str, value) -> int:
+    """API 收到的「美元/整数」→ 存储值。
+
+    cost_usd 收美元（可小数）→ 存分（最小 1 分）；其它资源按正整数。
+    非法值抛 ValueError，由调用方转 400。
+    """
+    if resource == 'cost_usd':
+        usd = float(value)
+        if usd <= 0:
+            raise ValueError('limit_value must be a positive number')
+        return max(1, int(round(usd * COST_LIMIT_CENTS_PER_DOLLAR)))
+    parsed = int(value)
+    if parsed <= 0:
+        raise ValueError('limit_value must be a positive integer')
+    return parsed
 
 
 def period_start(period: str, now: Optional[datetime] = None) -> Optional[datetime]:
@@ -54,15 +99,17 @@ def period_start(period: str, now: Optional[datetime] = None) -> Optional[dateti
 
 
 def _token_usage(workspace_id: int, start: Optional[datetime]) -> int:
-    """workspace 级 Token 用量：workspace 用户集合内的 AIRequestLog 累计。"""
-    from models import Organization, OrganizationMember
+    """workspace 级 Token 用量（平台内 AI 功能口径）：AIRequestLog 累计。
 
-    org = db.session.get(Organization, workspace_id)
+    保留给平台自身调用（任务助理/复杂度评估/OpenAI 兼容）的审计与展示；
+    runtime 引擎消耗走 runtime_metric_usage（llm_call_metrics）。
+    """
+    org = db.session.get(Organization, workspace_id) if workspace_id else None
     member_ids = [
         row[0] for row in db.session.query(OrganizationMember.user_id).filter_by(
             organization_id=workspace_id
         ).all()
-    ]
+    ] if workspace_id else []
     if org and org.owner_id and org.owner_id not in member_ids:
         member_ids.append(org.owner_id)
     query = db.session.query(func.coalesce(func.sum(AIRequestLog.total_tokens), 0))
@@ -75,35 +122,134 @@ def _token_usage(workspace_id: int, start: Optional[datetime]) -> int:
     return int(query.scalar() or 0)
 
 
+def _runtime_metric_scalar(resource: str):
+    """resource → llm_call_metrics 聚合表达式；不支持则返回 None。"""
+    return {
+        'tokens': func.coalesce(func.sum(LlmCallMetric.total_tokens), 0),
+        'cost_usd': func.coalesce(func.sum(LlmCallMetric.cost_usd), 0.0),
+        'num_turns': func.coalesce(func.sum(LlmCallMetric.num_turns), 0),
+    }.get(resource)
+
+
+def _metric_scope_filter(query, budget: Budget):
+    """按预算作用域给 llm_call_metrics 查询加过滤；project 级用项目任务集合。"""
+    query = query.filter(LlmCallMetric.workspace_id == budget.workspace_id)
+    if budget.scope_type == 'agent' and budget.agent_id:
+        return query.filter(LlmCallMetric.agent_id == budget.agent_id)
+    if budget.scope_type == 'project' and budget.project_id:
+        from models import Task
+        task_ids = [row[0] for row in db.session.query(Task.id).filter_by(
+            project_id=budget.project_id).limit(5000).all()]
+        if not task_ids:
+            return None
+        return query.filter(LlmCallMetric.task_id.in_(task_ids))
+    return query
+
+
+def runtime_metric_usage(budget: Budget, start: Optional[datetime]) -> Dict[str, Any]:
+    """runtime 引擎累计（llm_call_metrics）——tokens/cost_usd/num_turns 口径。"""
+    scalar = _runtime_metric_scalar(budget.resource)
+    if scalar is None:
+        return {'used': 0, 'not_tracked': True}
+    base = db.session.query(scalar)
+    scoped = _metric_scope_filter(base, budget)
+    if scoped is None:
+        return {'used': 0, 'not_tracked': False}
+    if start:
+        scoped = scoped.filter(LlmCallMetric.created_at >= start)
+    value = scoped.scalar()
+    if budget.resource == 'cost_usd':
+        try:
+            return {'used': float(value or 0.0), 'not_tracked': False}
+        except (TypeError, ValueError):
+            return {'used': 0.0, 'not_tracked': True}
+    return {'used': int(value or 0), 'not_tracked': False}
+
+
+def _attempt_seconds(workspace_id: int, start: Optional[datetime], budget: Budget,
+                     now: datetime) -> float:
+    """runtime 执行时长：agent_task_attempts 行级累计（与任务预算同一口径）。
+
+    未结束的 attempt 只有在对应任务仍有活跃租约时才计至 now——陈旧 ACTIVE
+    行（daemon 崩溃遗留）不得计时，否则会造成「假超支」。
+    """
+    query = db.session.query(
+        AgentTaskAttempt.task_id, AgentTaskAttempt.started_at, AgentTaskAttempt.ended_at,
+    ).filter(
+        AgentTaskAttempt.workspace_id == workspace_id,
+        AgentTaskAttempt.started_at.isnot(None),
+    )
+    if budget.scope_type == 'agent' and budget.agent_id:
+        query = query.filter(AgentTaskAttempt.agent_id == budget.agent_id)
+    rows = query.limit(2000).all()
+    live_task_ids = {
+        row[0] for row in db.session.query(AgentTaskLease.task_id).filter(
+            AgentTaskLease.workspace_id == workspace_id,
+            AgentTaskLease.active.is_(True),
+            AgentTaskLease.expires_at > now,
+        ).all()
+    }
+    total = 0.0
+    for task_id, started_at, ended_at in rows:
+        if start and started_at < start:
+            continue
+        if ended_at is None:
+            if task_id not in live_task_ids:
+                continue
+            end = now
+        else:
+            end = ended_at
+        total += max((end - started_at).total_seconds(), 0)
+    return total
+
+
+def _agent_run_seconds(workspace_id: int, start: Optional[datetime], budget: Budget) -> float:
+    """驱动引擎（GoalLoop/AgentRun）执行时长：agent_runs 行级累计。"""
+    rows = (
+        db.session.query(AgentRun.started_at, AgentRun.ended_at)
+        .filter(
+            AgentRun.workspace_id == workspace_id,
+            AgentRun.started_at.isnot(None),
+            AgentRun.ended_at.isnot(None),
+        )
+    )
+    if budget.scope_type == 'agent' and budget.agent_id:
+        rows = rows.filter(AgentRun.agent_id == budget.agent_id)
+    if start:
+        rows = rows.filter(AgentRun.started_at >= start)
+    return sum(
+        max((e - s_).total_seconds(), 0)
+        for s_, e in rows.limit(500).all()
+    )
+
+
 def get_usage(budget: Budget, now: Optional[datetime] = None) -> Dict[str, Any]:
     """计算单个预算的当前用量。返回 {used, not_tracked}。"""
     now = now or datetime.utcnow()
     start = period_start(budget.period, now)
 
-    if budget.resource == 'tokens':
-        if budget.scope_type != 'workspace':
-            return {'used': 0, 'not_tracked': True}
-        return {'used': _token_usage(budget.workspace_id, start), 'not_tracked': False}
+    if budget.resource in ('tokens', 'cost_usd', 'num_turns'):
+        # G5 修复：runtime 引擎真实消耗（llm_call_metrics）优先；同时保留平台
+        # 内 AI 功能口径（ai_request_logs）——两套调用都算「这个工作区花了多少」，
+        # 取两者之和。此前只认 ai_request_logs，runtime 的消耗根本看不到。
+        runtime = runtime_metric_usage(budget, start)
+        if runtime.get('not_tracked'):
+            runtime_used = 0.0
+        else:
+            runtime_used = float(runtime['used'])
+        platform_used = 0.0
+        if budget.resource == 'tokens':
+            platform_used = float(_token_usage(budget.workspace_id, start))
+        used = runtime_used + platform_used
+        if budget.resource == 'cost_usd':
+            return {'used': used, 'not_tracked': False}
+        return {'used': int(used), 'not_tracked': False}
 
     if budget.resource == 'duration_minutes':
-        rows = (
-            db.session.query(AgentRun.started_at, AgentRun.ended_at)
-            .filter(
-                AgentRun.workspace_id == budget.workspace_id,
-                AgentRun.started_at.isnot(None),
-                AgentRun.ended_at.isnot(None),
-            )
-        )
-        if budget.scope_type == 'agent' and budget.agent_id:
-            rows = rows.filter(AgentRun.agent_id == budget.agent_id)
-        if start:
-            rows = rows.filter(AgentRun.started_at >= start)
-        # 行级秒累计：跨方言可移植（SQLite/MySQL 一致），上限 500 行防全表扫描
-        total_seconds = sum(
-            max((e - s_).total_seconds(), 0)
-            for s_, e in rows.limit(500).all()
-        )
-        return {'used': int(total_seconds // 60), 'not_tracked': False}
+        # G5 修复：加上 attempts（runtime pull 路径的唯一时长来源）
+        seconds = _attempt_seconds(budget.workspace_id, start, budget, now)
+        seconds += _agent_run_seconds(budget.workspace_id, start, budget)
+        return {'used': int(seconds // 60), 'not_tracked': False}
 
     if budget.resource == 'concurrent':
         # 「在岗」语义与 active_agent_count 对齐：只统计未过期的活跃租约——
@@ -146,20 +292,32 @@ def check_budgets(workspace_id: int, agent_id: Optional[int] = None,
         usage = get_usage(budget, now=now)
         if usage.get('not_tracked'):
             continue
-        if usage['used'] >= budget.limit_value:
+        # cost_usd 存储单位是「分」、用量是美元，必须先归一化再比较。
+        limit = limit_in_usage_units(budget)
+        used_value = usage['used']
+        try:
+            hit = float(used_value) >= float(limit)
+        except (TypeError, ValueError):
+            hit = used_value >= limit
+        if hit:
             violations.append({
                 'budget_id': budget.id,
                 'scope_type': budget.scope_type,
                 'resource': budget.resource,
                 'period': budget.period,
-                'limit': budget.limit_value,
-                'used': usage['used'],
+                'limit': limit,
+                'used': used_value,
             })
     return violations
 
 
 def _has_pending_budget_event(workspace_id: int, budget_id: int) -> bool:
-    """同一预算是否已有未决（pending_approval）超限事件（幂等告警）。"""
+    """同一预算是否已有未决（pending_approval）超限事件（幂等告警）。
+
+    只对「未决」幂等：事件被裁决（approved/rejected/任何非 pending 状态）后
+    再超限应重新告警——此前只看「是否存在过 pending 事件」，一旦告警过就
+    永久静默，周期性超支（daily/monthly 预算）第二周期起人完全看不到。
+    """
     rows = (
         AgentTaskEvent.query
         .filter(

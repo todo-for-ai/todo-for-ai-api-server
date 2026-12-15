@@ -43,6 +43,7 @@ class LlmCallMetric(BaseModel):
     total_tokens = Column(Integer, comment='总tokens')
     cache_read_tokens = Column(Integer, comment='缓存读取tokens')
     cost_usd = Column(Float, comment='成本(美元,引擎上报则填)')
+    num_turns = Column(Integer, comment='回合数(引擎上报,预算 turns 维度数据源)')
 
     error_code = Column(String(64), comment='错误码')
     error_message = Column(String(512), comment='错误摘要')
@@ -72,6 +73,7 @@ class LlmCallMetric(BaseModel):
             total_tokens=data.get('total_tokens'),
             cache_read_tokens=data.get('cache_read_tokens'),
             cost_usd=data.get('cost_usd'),
+            num_turns=data.get('num_turns'),
             error_code=data.get('error_code'),
             error_message=data.get('error_message'),
             created_by=f"agent:{agent.id}",

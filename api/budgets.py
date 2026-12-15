@@ -31,11 +31,17 @@ def _serialize_budget(budget, include_usage=True):
     if include_usage:
         from services.budget_service import get_usage
 
+        from services.budget_service import limit_in_usage_units
+
         usage = get_usage(budget)
         data['usage'] = usage
+        limit_display = limit_in_usage_units(budget)
+        # 对外统一用「与用量同单位」的上限：cost_usd 显示美元而不是存储的分
+        if budget.resource == 'cost_usd':
+            data['limit_value'] = round(float(limit_display), 2)
         data['usage_ratio'] = (
-            round(usage['used'] / budget.limit_value, 4)
-            if budget.limit_value and not usage.get('not_tracked') else None
+            round(usage['used'] / limit_display, 4)
+            if limit_display and not usage.get('not_tracked') else None
         )
     return data
 
@@ -121,13 +127,11 @@ def create_budget(workspace_id: int):
     if period not in Budget.PERIODS:
         return ApiResponse.error(f'invalid period, one of {Budget.PERIODS}', 400).to_response()
 
+    from services.budget_service import store_limit_from_usage_units
     try:
-        limit_value = int(data.get('limit_value'))
-    except (TypeError, ValueError):
-        return ApiResponse.error('limit_value must be a positive integer', 400).to_response()
-    if limit_value <= 0:
-        return ApiResponse.error('limit_value must be a positive integer', 400).to_response()
-
+        limit_value = store_limit_from_usage_units(resource, data.get('limit_value'))
+    except (TypeError, ValueError) as exc:
+        return ApiResponse.error(str(exc) or 'limit_value must be positive', 400).to_response()
     refs, scope_err = _validate_scope_refs(data, workspace_id)
     if scope_err:
         return ApiResponse.error(scope_err, 400).to_response()
@@ -198,12 +202,11 @@ def update_budget(workspace_id: int, budget_id: int):
 
     data = request.get_json()
     if 'limit_value' in data:
+        from services.budget_service import store_limit_from_usage_units
         try:
-            limit_value = int(data['limit_value'])
-        except (TypeError, ValueError):
-            return ApiResponse.error('limit_value must be a positive integer', 400).to_response()
-        if limit_value <= 0:
-            return ApiResponse.error('limit_value must be a positive integer', 400).to_response()
+            limit_value = store_limit_from_usage_units(budget.resource, data['limit_value'])
+        except (TypeError, ValueError) as exc:
+            return ApiResponse.error(str(exc) or 'limit_value must be positive', 400).to_response()
         budget.limit_value = limit_value
     if 'is_active' in data:
         budget.is_active = bool(data['is_active'])

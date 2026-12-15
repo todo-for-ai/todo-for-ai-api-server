@@ -22,7 +22,7 @@ _FIELD_CAPS = {
 _STRING_FIELDS = ('engine', 'model', 'base_url', 'status',
                   'error_code', 'error_message')
 _INT_FIELDS = ('task_id', 'duration_ms', 'input_tokens', 'output_tokens',
-               'total_tokens', 'cache_read_tokens')
+               'total_tokens', 'cache_read_tokens', 'num_turns')
 _FLOAT_FIELDS = ('cost_usd',)
 
 # 分位数计算的时长采样上限（窗口内调用远超此数时以采样近似，足够可观测）
