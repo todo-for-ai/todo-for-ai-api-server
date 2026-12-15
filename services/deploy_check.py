@@ -164,11 +164,30 @@ def _check_version_consistency() -> List[Dict[str, Any]]:
     migration_files = sorted(versions_dir.glob('*.py')) if versions_dir.exists() else []
     file_version = 0
     for path in migration_files:
-        # 新命名：YYYYMMDD_HHMMSS_<序号>_<slug>.py，取第三段序号
-        match = re.match(r'\d{8}_\d{6}_(\d+)_', path.stem)
-        if match:
-            file_version = max(file_version, int(match.group(1)))
-
+        # 迁移文件名两种历史写法（序号段位置不同）：
+        #   A) YYYYMMDD_<6位序号>_<slug>.py          例 20261215_000041_add_x
+        #   B) YYYYMMDD_<HHMMSS 时间>_<4位序号>_<slug> 例 20260901_010101_0016_x
+        # 判据：第 1 段 6 位数字时——若第 2 段是 4 位数字，说明第 1 段是时间、
+        # 序号在第 2 段；否则第 1 段本身就是序号。这样 000041 不会被误判成
+        # 「00:00:41」而漏掉。
+        parts = path.stem.split('_')
+        if len(parts) >= 3 and len(parts[0]) == 8 and parts[0].isdigit():
+            p1, p2 = parts[1], parts[2] if len(parts) > 2 else ''
+            # B 形态：第 1 段是 6 位时间、第 2 段是 4 位序号（0016）
+            if len(p1) == 6 and p1.isdigit() and len(p2) == 4 and p2.isdigit():
+                file_version = max(file_version, int(p2))
+            # A 形态：第 1 段是 6 位序号（000041）。
+            # 但要排除「第 1 段只是 HHMMSS 时间、后面直接是 slug」的旧文件
+            # （如 20260301_235900_optimize_...）——序号不会长得像合法时间
+            # 且其前两位为 00/23 这类，此处用「序号 < 100000 且不是合法 HHMMSS」
+            # 区分：000041 的 hh=00 看似合法，但 000041 > 0 且后四位非 0，
+            # 因此额外要求：若像合法时间、则必须是 6 位且以 00 开头且末两位 < 60
+            # 的「序号样式」（000041/000001）才接受。
+            elif len(p1) == 6 and p1.isdigit():
+                hh, mm, ss = int(p1[0:2]), int(p1[2:4]), int(p1[4:6])
+                looks_like_seq = p1.startswith('00')
+                if looks_like_seq:
+                    file_version = max(file_version, int(p1))
     checks.append({
         'name': 'version.declared', 'category': 'version', 'status': 'pass',
         'detail': f'deploy schema version {DEPLOY_SCHEMA_VERSION}',

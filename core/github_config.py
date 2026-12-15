@@ -17,8 +17,9 @@ class GitHubConfig:
         self.client_id = os.environ.get('GITHUB_CLIENT_ID')
         self.client_secret = os.environ.get('GITHUB_CLIENT_SECRET')
         
-        if not self.client_id or not self.client_secret:
-            raise ValueError("GitHub OAuth 配置缺失")
+        # GitHub 登录是可选的：缺配置时只禁用该入口（guest/邮箱登录仍可用）。
+        # 此前直接 raise 会让自建部署必须先去申请 GitHub App 才能启动。
+        self.enabled = bool(self.client_id and self.client_secret)
 
 
 class GitHubService:
@@ -35,17 +36,18 @@ class GitHubService:
         self.app = app
         self.config = GitHubConfig()
         
-        # 初始化 OAuth
+        # 初始化 OAuth（未配置凭据时跳过注册，调用方应检查 github_service.enabled）
         self.oauth = OAuth(app)
-        self.oauth.register(
-            'github',
-            client_id=self.config.client_id,
-            client_secret=self.config.client_secret,
-            authorize_url='https://github.com/login/oauth/authorize',
-            access_token_url='https://github.com/login/oauth/access_token',
-            userinfo_endpoint='https://api.github.com/user',
-            client_kwargs={'scope': 'user:email'}
-        )
+        if self.config.enabled:
+            self.oauth.register(
+                'github',
+                client_id=self.config.client_id,
+                client_secret=self.config.client_secret,
+                authorize_url='https://github.com/login/oauth/authorize',
+                access_token_url='https://github.com/login/oauth/access_token',
+                userinfo_endpoint='https://api.github.com/user',
+                client_kwargs={'scope': 'user:email'}
+            )
         
         # 初始化 JWT
         self.jwt_manager = JWTManager(app)
