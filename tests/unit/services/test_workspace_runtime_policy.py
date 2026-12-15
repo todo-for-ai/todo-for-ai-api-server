@@ -212,3 +212,54 @@ def test_ensure_agent_pod_uses_workspace_quota_override(_isolated_app):
     result = controller.ensure_agent_pod(agent, "agk_x")
     assert result["status"] == "workspace_pod_limit"
     assert result["cap"] == 2
+
+
+class TestNoKubernetesEnvironment:
+    """没有 k8s 的部署（CI / docker / baremetal）也必须能查看配额设置。
+
+    此前 `_init_k8s_client` 只兜住 load_incluster_config，回退的
+    load_kube_config 抛 ConfigException 时直接冒泡，`AgentRuntimeController()`
+    构造失败；而 get_runtime_settings 为了取类级默认值就构造了 provider，
+    于是「查看/保存工作区配额」在非 k8s 部署里必然 500。CI 上暴露、
+    本地因存在 kubeconfig 而测不出。
+    """
+
+    def test_controller_constructs_without_cluster_config(self, monkeypatch, tmp_path):
+        from kubernetes.config import config_exception
+
+        import services.agent_runtime_controller as arc
+
+        def _raise(*_args, **_kwargs):
+            raise config_exception.ConfigException("Invalid kube-config file. No configuration found.")
+
+        monkeypatch.setattr(arc._k8s().config, "load_incluster_config", _raise)
+        monkeypatch.setattr(arc._k8s().config, "load_kube_config", _raise)
+        # 类常量默认值拼装（不构造真实客户端）
+        monkeypatch.setattr(arc, "_k8s_client", lambda: (_ for _ in ()).throw(AssertionError("不应创建客户端")))
+
+        controller = arc.AgentRuntimeController()
+        assert controller.k8s_client is None
+        assert controller.unavailable_reason  # 如实标记，不假装可用
+
+    def test_settings_use_class_constants_not_provider_instance(self, monkeypatch):
+        """配额默认值只读类常量，不触发 provider 构造。"""
+        from services.cloud_runtime import management
+
+        def _boom(*_a, **_k):
+            raise AssertionError("读取配额默认值不应构造 runtime provider")
+
+        # management 在自己的模块命名空间里 import 了它，patch 那一份
+        monkeypatch.setattr(management, "get_runtime_provider", _boom)
+        from models import User, Organization
+
+        user = User(username=f"k_{uuid.uuid4().hex[:6]}", email=f"k_{uuid.uuid4().hex[:5]}@t.io")
+        db.session.add(user)
+        db.session.flush()
+        org = Organization(name=f"ko_{uuid.uuid4().hex[:6]}", slug=f"ko_{uuid.uuid4().hex[:6]}",
+                           owner_id=user.id)
+        db.session.add(org)
+        db.session.commit()
+
+        settings = management.get_runtime_settings(org.id)["settings"]
+        assert settings["max_pods"] > 0
+        assert settings["idle_timeout_minutes"] > 0

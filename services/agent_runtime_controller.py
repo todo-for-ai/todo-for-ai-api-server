@@ -59,18 +59,32 @@ class AgentRuntimeController(RuntimeProvider):
         self.namespace = getattr(Config, 'K8S_AGENT_NAMESPACE', None) or 'todo4ai-agents'
         self.k8s_client = None
         self.core_v1 = None
+        # 无集群配置时如实标记（不假装可用）：构造本身不抛异常，具体操作
+        # 才报「k8s 不可用」，避免「查看/保存配额」之类的只读端点在没有
+        # k8s 的部署里直接 500。
+        self.unavailable_reason = None
         self._init_k8s_client()
 
     def _init_k8s_client(self):
-        """初始化 K8s 客户端"""
+        """初始化 K8s 客户端。
+
+        依次尝试集群内配置与本地 kubeconfig；两者都缺失（CI、docker、
+        baremetal 等非 k8s 部署）时标记 unavailable_reason 而不是抛出
+        ConfigException——此前 __init__ 会直接崩，任何顺带取类常量默认值的
+        调用路径都会 500。
+        """
+        config_exc = _k8s().config.config_exception.ConfigException
         try:
-            # 尝试加载集群内配置
             _k8s().config.load_incluster_config()
             logger.info("controller.k8s_loaded source=incluster")
-        except _k8s().config.config_exception.ConfigException:
-            # 回退到本地配置
-            _k8s().config.load_kube_config()
-            logger.info("controller.k8s_loaded source=kubeconfig")
+        except config_exc:
+            try:
+                _k8s().config.load_kube_config()
+                logger.info("controller.k8s_loaded source=kubeconfig")
+            except config_exc as exc:
+                self.unavailable_reason = str(exc)
+                logger.warning("controller.k8s_unavailable %s", exc)
+                return
 
         self.k8s_client = _k8s_client().ApiClient()
         self.core_v1 = _k8s_client().CoreV1Api(self.k8s_client)

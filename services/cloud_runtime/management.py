@@ -128,7 +128,12 @@ def list_runtime_pods(workspace_id):
 
 
 def get_runtime_settings(workspace_id):
-    settings = get_workspace_runtime_setting(get_runtime_provider(), workspace_id)
+    # 配额默认值只需要 provider 的类级常量（MAX_PODS_PER_WORKSPACE 等），
+    # 不需要构造 provider 实例。此前这里调 get_runtime_provider()，在
+    # docker/baremetal/remote 部署里会去初始化 K8s 客户端并在无 kubeconfig
+    # 时抛 ConfigException——即“在没有 k8s 的环境里查看配额设置直接 500”。
+    from services.agent_runtime_controller import AgentRuntimeController
+    settings = get_workspace_runtime_setting(AgentRuntimeController, workspace_id)
     # 当前「正在干活」的 distinct Agent 数，供前端显示水位（active/limit）
     return {
         'settings': settings,
