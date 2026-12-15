@@ -32,6 +32,15 @@ from api.auth._core import (
 )
 
 
+def _site_base_url() -> str:
+    """自建部署的站点基地址；未配置 FRONTEND_URL 时回退官方域名（保持原行为）。
+
+    硬编码 todo4ai.org 会让自建实例把用户跳去官网，因此部署时设 FRONTEND_URL。
+    """
+    configured = os.environ.get('FRONTEND_URL', '').strip()
+    return configured.rstrip('/') if configured else 'https://todo4ai.org'
+
+
 @auth_bp.route('/login/github', methods=['GET'])
 def github_login():
     """启动GitHub登录流程"""
@@ -40,8 +49,9 @@ def github_login():
         is_docker = os.environ.get('DOCKER_ENV') == 'true'
         if is_docker:
             # 生产环境使用域名
-            default_redirect_uri = 'https://todo4ai.org/todo-for-ai/api/v1/auth/callback'
-            frontend_base = 'https://todo4ai.org'
+            base = _site_base_url()
+            default_redirect_uri = f'{base}/todo-for-ai/api/v1/auth/callback'
+            frontend_base = base
         else:
             # 开发环境使用localhost
             default_redirect_uri = 'http://localhost:50110/todo-for-ai/api/v1/auth/callback'
@@ -72,8 +82,9 @@ def google_login():
         is_docker = os.environ.get('DOCKER_ENV') == 'true'
         if is_docker:
             # 生产环境使用域名
-            default_redirect_uri = 'https://todo4ai.org/todo-for-ai/api/v1/auth/google/callback'
-            frontend_base = 'https://todo4ai.org'
+            base = _site_base_url()
+            default_redirect_uri = f'{base}/todo-for-ai/api/v1/auth/google/callback'
+            frontend_base = base
         else:
             # 开发环境使用localhost
             default_redirect_uri = 'http://localhost:50110/todo-for-ai/api/v1/auth/google/callback'
@@ -125,7 +136,7 @@ def github_callback():
 
         # 获取重定向URL，默认到dashboard - 根据环境动态设置
         is_docker = os.environ.get('DOCKER_ENV') == 'true'
-        default_dashboard = 'https://todo4ai.org/todo-for-ai/pages/dashboard' if is_docker else 'http://127.0.0.1:50111/todo-for-ai/pages/dashboard'
+        default_dashboard = f'{_site_base_url()}/todo-for-ai/pages/dashboard' if is_docker else 'http://127.0.0.1:50111/todo-for-ai/pages/dashboard'
         redirect_url = session.pop('redirect_after_login', default_dashboard)
 
         # 重定向到前端，并在URL中包含令牌（包括access_token和refresh_token）
@@ -167,7 +178,7 @@ def google_callback():
 
         # 获取重定向URL，默认到dashboard - 根据环境动态设置
         is_docker = os.environ.get('DOCKER_ENV') == 'true'
-        default_dashboard = 'https://todo4ai.org/todo-for-ai/pages/dashboard' if is_docker else 'http://127.0.0.1:50111/todo-for-ai/pages/dashboard'
+        default_dashboard = f'{_site_base_url()}/todo-for-ai/pages/dashboard' if is_docker else 'http://127.0.0.1:50111/todo-for-ai/pages/dashboard'
         redirect_url = session.pop('redirect_after_login', default_dashboard)
 
         # 重定向到前端，并在URL中包含令牌（包括access_token和refresh_token）

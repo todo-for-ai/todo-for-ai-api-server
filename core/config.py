@@ -60,6 +60,9 @@ class Config:
     SESSION_KEY_PREFIX = 'todo-for-ai:'
     SESSION_FILE_DIR = '/tmp/flask-sessions'
 
+    # 站点对外地址（自建部署的连接链接基地址；空则回退官方域名）
+    FRONTEND_URL = os.environ.get('FRONTEND_URL', '')
+
     # Agent 运行时环境后端（k8s | docker | compose | baremetal | remote）
     RUNTIME_PROVIDER = os.environ.get('RUNTIME_PROVIDER', 'k8s')
     DOCKER_RUNTIME_IMAGE = os.environ.get('DOCKER_RUNTIME_IMAGE', 'todo4ai/agent-runtime:latest')

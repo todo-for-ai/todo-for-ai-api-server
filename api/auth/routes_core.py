@@ -47,7 +47,12 @@ def guest_login():
     try:
         # 根据环境确定前端地址
         is_docker = os.environ.get('DOCKER_ENV') == 'true'
-        frontend_base = 'https://todo4ai.org' if is_docker else (_pkg.request.headers.get('Origin') or 'http://127.0.0.1:50111')
+        # 自建部署设 FRONTEND_URL 避免跳去官方站点；未设置时保持原行为
+        configured = os.environ.get('FRONTEND_URL', '').strip().rstrip('/')
+        if configured:
+            frontend_base = configured
+        else:
+            frontend_base = 'https://todo4ai.org' if is_docker else (_pkg.request.headers.get('Origin') or 'http://127.0.0.1:50111')
 
         # return_to 兼容相对路径与错误域名
         return_to = _pkg.request.args.get('return_to', '/todo-for-ai/pages/dashboard')
