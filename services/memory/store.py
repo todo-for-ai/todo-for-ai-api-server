@@ -31,6 +31,7 @@ def remember(scope, kind, title, content, *, source_type='manual',
         scope_type=scope.scope_type.value,
         scope_id=scope.scope_id,
         dedupe_key=key,
+        is_valid=1,
     ).first()
     if existing:
         # 重复验证：置信度小幅上调（封顶 95）；人工来源补标 human_edited
@@ -39,6 +40,26 @@ def remember(scope, kind, title, content, *, source_type='manual',
             existing.human_edited = 1
         db.session.commit()
         return {'memory': existing, 'created': False}
+
+    # 命中了同 dedupe_key 的已软删行（用户「遗忘」后用相同内容重新记忆）：
+    # 复用该行并置回有效，否则新行会撞 dedupe_key 唯一约束、或旧行永远召回不到。
+    revoked = AgentMemory.query.filter_by(
+        organization_id=scope.organization_id,
+        scope_type=scope.scope_type.value,
+        scope_id=scope.scope_id,
+        dedupe_key=key,
+        is_valid=0,
+    ).first()
+    if revoked:
+        revoked.kind = kind
+        revoked.confidence = max(0, min(100, int(confidence)))
+        revoked.human_edited = 1 if human_edited else 0
+        revoked.source_type = source_type
+        revoked.source_task_id = source_task_id
+        revoked.agent_id = agent_id
+        revoked.is_valid = 1
+        db.session.commit()
+        return {'memory': revoked, 'created': True}
 
     row = AgentMemory(
         organization_id=scope.organization_id,

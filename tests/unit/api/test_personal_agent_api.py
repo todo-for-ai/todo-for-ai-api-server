@@ -224,6 +224,54 @@ def test_personal_memory_requires_workspace(client, db_session):
     assert "workspace" in resp.get_json()["message"]
 
 
+def test_forgotten_memory_can_be_remembered_again(client, db_session):
+    """遗忘后用相同内容重新记忆：应复用原行并置回有效（不能被软删行噎住）。"""
+    user = _make_user(db_session)
+    _make_org(db_session, user)
+    _provision(client, user)
+
+    body = {"title": "部署偏好", "content": "发布前先在 127.0.0.1 跑 smoke:pages"}
+    first = client.post(f"{BASE_URL}/agents/personal/memories", json=body,
+                        headers=_headers(user))
+    assert first.status_code == 201
+    memory_id = first.get_json()["data"]["memory"]["id"]
+
+    assert client.delete(f"{BASE_URL}/agents/personal/memories/{memory_id}",
+                         headers=_headers(user)).status_code == 200
+
+    again = client.post(f"{BASE_URL}/agents/personal/memories", json=body,
+                        headers=_headers(user))
+    assert again.status_code == 201, again.get_json()
+    assert again.get_json()["data"]["created"] is True
+    assert again.get_json()["data"]["memory"]["id"] == memory_id
+    assert [m["id"] for m in client.get(
+        f"{BASE_URL}/agents/personal/memories", headers=_headers(user)
+    ).get_json()["data"]["items"]] == [memory_id]
+
+
+def test_context_recall_returns_memory_hits(client, db_session):
+    """context?query= 的记忆召回必须真的返回命中（曾因 hit.kind 取错结构恒为空）。"""
+    user = _make_user(db_session)
+    _make_org(db_session, user)
+    _provision(client, user)
+
+    client.post(f"{BASE_URL}/agents/personal/memories", json={
+        "title": "部署偏好",
+        "content": "发布前先在 127.0.0.1 上跑 smoke:pages",
+    }, headers=_headers(user))
+
+    resp = client.get(f"{BASE_URL}/agents/personal/context?query=smoke",
+                      headers=_headers(user))
+    assert resp.status_code == 200, resp.get_json()
+    hits = resp.get_json()["data"]["memory_hits"]
+    assert hits, "recall should return at least one hit"
+    hit = hits[0]
+    assert hit["title"] == "部署偏好"
+    assert "smoke:pages" in hit["snippet"]
+    # 前端 ProfileCard/MessagesCard 依赖的字段必须在（kind/scope 都是标签）
+    assert set(hit) >= {"kind", "title", "snippet", "scope"}
+
+
 def test_context_bundle_includes_persona_memory_and_pending_counts(client, db_session, duo):
     alice, bob = duo["alice"], duo["bob"]
     _provision(client, alice)

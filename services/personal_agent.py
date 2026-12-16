@@ -397,15 +397,17 @@ def context_bundle(profile: PersonalAgentProfile, user, query=None, memory_limit
         if scope is not None:
             try:
                 hits = memory_store.recall([scope], query, top_k=min(5, memory_limit))
+                # recall 返回的是格式化后的 dict（scope_label/title/snippet），
+                # 不是带 kind/score 属性的对象；按 dict 取，缺失给安全默认值。
                 recall_hits = [
                     {
-                        'kind': hit.kind,
-                        'title': hit.title,
-                        'snippet': hit.snippet,
-                        'score': round(float(hit.score or 0.0), 3),
-                        'scope': getattr(hit, 'scope_type', None) or 'user',
+                        'kind': hit.get('scope_label') or 'user',
+                        'title': hit.get('title'),
+                        'snippet': hit.get('snippet') or '',
+                        'score': hit.get('score'),
+                        'scope': hit.get('scope_label') or 'user',
                     }
-                    for hit in hits
+                    for hit in hits or []
                 ]
             except Exception:  # noqa: BLE001 —— 召回失败不得阻断上下文
                 log.warning('personal_agent.recall_failed', exc_info=True)
