@@ -14,6 +14,7 @@ from models import (
     AgentTaskAttempt,
     AgentTaskAttemptState,
     AgentTaskLease,
+    PersonalAgentProfile,
     Task,
     TaskStatus,
     Project,
@@ -152,6 +153,29 @@ def _build_agent_profile(agent):
         'secret_capability_refs': secret_capability_refs,
         'notification_channels': agent.notification_channels or {},
         'working_schedule': agent.working_schedule or {},
+        # 个人代理身份：运行时据此轮询 /agent/personal/inbox 并把 persona +
+        # 个人记忆召回注入 prompt。普通 Agent 这里是 null，行为完全不变。
+        'personal_agent': _build_personal_agent_ref(agent),
+    }
+
+
+def _build_personal_agent_ref(agent):
+    """若该 Agent 绑定了 Personal Agent profile，返回运行时需要的身份信息。"""
+    profile = PersonalAgentProfile.query.filter_by(agent_id=agent.id).first()
+    if profile is None:
+        return None
+    return {
+        'profile_id': profile.id,
+        'user_id': profile.user_id,
+        'workspace_id': profile.workspace_id,
+        'display_name': profile.display_name,
+        'persona': profile.persona or '',
+        'language': profile.language,
+        'timezone': profile.timezone,
+        'auto_accept_delegations': bool(profile.auto_accept_delegations),
+        'inbox_enabled': bool(profile.is_enabled),
+        'inbox_path': '/agent/personal/inbox',
+        'context_path': '/agent/personal/context',
     }
 
 

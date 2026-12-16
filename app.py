@@ -204,6 +204,7 @@ def register_blueprints(app):
     from api.agent_workspace_secrets import agent_workspace_secrets_bp
     from api.agent_runtime_auth import agent_runtime_auth_bp
     from api.agent_runtime_pull import agent_runtime_pull_bp
+    from api.agent_personal_runtime import agent_personal_runtime_bp
     from api.agent_runtime_commit import agent_runtime_commit_bp
     from api.agent_runtime_grants import agent_runtime_grants_bp
     from api.agent_runtime_interactions import agent_runtime_interactions_bp
@@ -276,6 +277,7 @@ def register_blueprints(app):
     app.register_blueprint(agent_workspace_secrets_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(agent_runtime_auth_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(agent_runtime_pull_bp, url_prefix='/todo-for-ai/api/v1')
+    app.register_blueprint(agent_personal_runtime_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(agent_runtime_commit_bp, url_prefix='/todo-for-ai/api/v1')
     # Agent 游标拉取任务聊天：daemon 侧路径为 /agent/tasks/<id>/chat，
     # 而路由定义在 tasks_bp 的 /agent/<id>/chat（前缀 tasks 后是 /tasks/agent/<id>/chat）。
