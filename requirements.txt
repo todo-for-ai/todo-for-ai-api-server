@@ -57,7 +57,10 @@ PyYAML>=6.0
 
 # Personal Agent（个人代理）契约与平台默认实现。源码在独立仓库
 # todo-for-ai/personal-agent；宿主只做适配（见 api/personal_agent_host.py）。
-# 独立仓库推送到 GitHub 后按 git 引用（尚未发布到 PyPI）：
-#   personal-agent @ git+https://github.com/todo-for-ai/personal-agent.git@v0.1.0
-# 本地联调：pip install -e /path/to/personal-agent
-personal-agent @ git+https://github.com/todo-for-ai/personal-agent.git@97a04284df760ec120c07175a6138163d9fd29e0
+# 独立仓库尚未推到 GitHub（本地 git@personal-agent 仓库无 remote），因此这里仍指向
+# 旧提交作为占位：**推到远端后请改成新提交/标签（v0.2.0 含对话契约）**，否则
+# 镜像里装到的包缺少 personal_agent.contracts_chat / platform.chat_service。
+# 本地联调：PYTHONPATH=/path/to/personal-agent/src 或 pip install -e /path/to/personal-agent
+personal-agent @ git+https://github.com/todo-for-ai/personal-agent.git@v0.2.0
+# 后备（v0.2.0 标签尚未创建时）：旧提交
+# personal-agent @ git+https://github.com/todo-for-ai/personal-agent.git@97a04284df760ec120c07175a6138163d9fd29e0
