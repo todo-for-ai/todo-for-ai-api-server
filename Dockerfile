@@ -21,11 +21,27 @@ RUN apt-get update && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# 复制依赖文件
+# 复制依赖文件与 vendored 的 personal-agent wheel
+# （personal-agent 远端尚未推送，requirements 用仓库内 wheel，构建自包含）
 COPY requirements.txt .
+COPY vendor/ ./vendor/
 
 # 安装 Python 依赖（含独立包 personal-agent；本地可用 .dockerignore 外置源码）
-RUN pip install --no-cache-dir -r requirements.txt
+# 国内镜像偶发断流（ProtocolError/RemoteDisconnected），失败自动重试整轮。
+RUN set -eux; \
+    ok=0; \
+    for attempt in 1 2 3 4 5; do \
+        if [ -n "${PIP_INDEX_URL:-}" ]; then \
+            pip install --timeout 180 --retries 20 --no-cache-dir \
+                -i "$PIP_INDEX_URL" -r requirements.txt && ok=1 && break; \
+        else \
+            pip install --timeout 180 --retries 20 --no-cache-dir \
+                -r requirements.txt && ok=1 && break; \
+        fi; \
+        echo "pip 第 $attempt 次失败，5s 后重试"; \
+        sleep 5; \
+    done; \
+    [ "$ok" = "1" ] || exit 1
 
 # 复制应用代码
 COPY . .
