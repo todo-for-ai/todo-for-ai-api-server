@@ -60,4 +60,4 @@ PyYAML>=6.0
 # 独立仓库推送到 GitHub 后按 git 引用（尚未发布到 PyPI）：
 #   personal-agent @ git+https://github.com/todo-for-ai/personal-agent.git@v0.1.0
 # 本地联调：pip install -e /path/to/personal-agent
-personal-agent @ git+https://github.com/todo-for-ai/personal-agent.git@97222b6
+personal-agent @ git+https://github.com/todo-for-ai/personal-agent.git@97a04284df760ec120c07175a6138163d9fd29e0
