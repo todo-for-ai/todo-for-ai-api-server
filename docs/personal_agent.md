@@ -102,7 +102,7 @@ v0.1 的个人代理只有「协作骨架」（画像/记忆/私信/委托）。
 ## 部署注意
 
 personal-agent 的 GitHub 远端尚未创建，`requirements.txt` 因此用**仓库内
-vendored wheel**（`vendor/personal_agent-0.2.0-py3-none-any.whl`）；两个
+vendored wheel**（`vendor/personal_agent-0.2.1-py3-none-any.whl`）；两个
 Dockerfile 都会把 `vendor/` 复制到 `/app/vendor`。升级流程：在 personal-agent
 打 tag → `pip wheel --no-deps -w vendor` → 提交新 wheel 并同步 requirements。
 

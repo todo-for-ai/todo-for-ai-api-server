@@ -297,3 +297,127 @@ def test_agent_session_can_talk_in_conversation(client, db_session, monkeypatch)
                        json={"text": "汇报一下今天"}, headers=headers)
     assert resp.status_code == 200, resp.get_json()
     assert resp.get_json()["data"]["assistant_message"]["content"] == "我是你的个人代理。"
+
+
+# ── 流式 ────────────────────────────────────────────────────────
+
+def test_stream_endpoint_emits_events(client, db_session, monkeypatch):
+    """SSE 端点：正文增量 + 工具事件 + 最终 message，事件齐全且顺序可读。"""
+    from personal_agent.contracts_chat import LLMResult
+
+    class StreamPort:
+        """每轮新建一个实例：端口自己的轮次状态不带进下一轮。"""
+
+        def __init__(self, events):
+            self.events = events
+
+        def complete(self, request):
+            return LLMResult(text='(fallback)')
+
+        def stream(self, request):
+            yield from self.events
+
+    port = {'events': [
+        [('reasoning_delta', '先查任务。'),
+         ('tool_call_delta', {'index': 0, 'id': 'c1',
+                              'function': {'name': 'list_my_tasks',
+                                           'arguments': '{}'}}),
+         ('usage', {'prompt_tokens': 12, 'completion_tokens': 4})],
+        [('text_delta', '你没有任务。'),
+         ('usage', {'prompt_tokens': 15, 'completion_tokens': 6})],
+    ]}
+
+    def _next_stream(_self, request):
+        events = port['events'].pop(0) if port['events'] else [('text_delta', 'x')]
+        return StreamPort(events).stream(request)
+
+    from api import personal_agent_chat_host as host
+    monkeypatch.setattr(host.PlatformLLMPort, 'stream', _next_stream)
+    monkeypatch.setattr(host.PlatformLLMPort, 'complete',
+                        lambda _self, request: LLMResult(text='(fallback)'))
+    user, _, _ = _make_model_ready(db_session)
+    _provision(client, user)
+
+    resp = client.post(f"{BASE_URL}/agents/personal/chat/stream",
+                       json={"text": "我还有任务吗"}, headers=_headers(user))
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    events = [line[7:] for line in body.splitlines() if line.startswith('event: ')]
+    assert events[-1] == 'done'
+    assert 'delta' in events and 'tool_start' in events and 'message' in events
+    assert 'reasoning' in events
+    # 正文增量拼接等于最终消息正文
+    deltas = []
+    for block in body.split('\n\n'):
+        lines = [l for l in block.splitlines() if l.startswith('event: ') or l.startswith('data: ')]
+        if len(lines) < 2:
+            continue
+        name = lines[0][7:]
+        data = json.loads(lines[1][6:])
+        if name == 'delta':
+            deltas.append(data['text'])
+    assert ''.join(deltas) == '你没有任务。'
+
+
+def test_stream_budget_guard(tmp_path, db_session):
+    """预算超限时流式端口直接拒绝（而不是先烧钱）。"""
+    from api.personal_agent_chat_host import PlatformLLMPort
+    from personal_agent.contracts import PersonalAgentError
+    from personal_agent.contracts_chat import LLMRequest
+    user, _, _ = _make_model_ready(db_session)
+
+    from models import Budget
+    # 造一个已经超限的 tokens 预算（工作区级）
+    import uuid as _uuid
+    from models import Organization
+    org = Organization(owner_id=user.id, name=f"b_{_uuid.uuid4().hex[:6]}",
+                       slug=f"b-{_uuid.uuid4().hex[:8]}")
+    db_session.add(org)
+    db_session.commit()
+    from models import OrganizationMember, OrganizationMemberStatus
+    db_session.add(OrganizationMember(organization_id=org.id, user_id=user.id,
+                                      status=OrganizationMemberStatus.ACTIVE))
+    db_session.commit()
+    Budget.create(scope_type='workspace', workspace_id=org.id, resource='tokens',
+                  limit_value=1, period='daily')
+    db_session.commit()
+    # 写一条已用 token 记录
+    from models import AIRequestLog
+    db_session.add(AIRequestLog(request_id=f"r{_uuid.uuid4().hex[:8]}",
+                                user_id=user.id, feature='t',
+                                total_tokens=100, error_code=0))
+    db_session.commit()
+    try:
+        list(PlatformLLMPort(user.id).stream(LLMRequest(messages=[{'role': 'user', 'content': 'hi'}])))
+        assert False, 'expected budget rejection'
+    except PersonalAgentError as exc:
+        assert '预算' in str(exc) or 'budget' in str(exc).lower()
+
+
+def test_tool_get_task_reads_back_after_update(client, db_session, monkeypatch):
+    """改完要能回读：get_task 返回正文，权限只限本人。"""
+    from personal_agent.contracts import PersonalAgentError
+    from personal_agent.contracts_chat import LLMResult, ToolCall
+    from models import Task
+    from api import personal_agent_chat_host as host
+
+    user, org, project = user_org_project(db_session)
+    client.put(f"{BASE_URL}/agents/personal",
+               json={"default_project_id": project.id}, headers=_headers(user))
+
+    # 工具动作本身单独验证（不经过模型）：建 → 回读
+    _, profile = host.service_for(user)._profile()
+    tools = host.PlatformToolHost(user, profile)
+    created = tools.run("create_task", {"title": "发布检查", "content": "回归/版本号/回滚"})
+    task = Task.query.filter_by(title="发布检查", owner_id=user.id).first()
+    assert task is not None, created
+    detail = tools.run("get_task", {"task_id": task.id})
+    assert "回归/版本号/回滚" in detail
+
+    # 不是本人任务 → 拒绝
+    other = _make_user(db_session)
+    _make_org(db_session, other)
+    _, other_profile = host.service_for(other)._profile()
+    with pytest.raises(PersonalAgentError):
+        host.PlatformToolHost(other, other_profile).run(
+            "get_task", {"task_id": task.id})

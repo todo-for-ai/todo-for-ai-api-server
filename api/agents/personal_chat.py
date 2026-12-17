@@ -20,7 +20,9 @@
 
 from __future__ import annotations
 
-from flask import request
+import json
+
+from flask import Response, request, stream_with_context
 
 from personal_agent.contracts import ErrorCode, PersonalAgentError
 from personal_agent.contracts_chat import ChatTurn
@@ -184,6 +186,45 @@ def send_personal_chat():
         return ApiResponse.success(reply.to_dict(), 'Reply generated').to_response()
     except PersonalAgentError as e:
         return _error(e)
+
+
+def _sse(event: str, payload: dict) -> str:
+    data = json.dumps(payload, ensure_ascii=False, default=str)
+    return f'event: {event}\ndata: {data}\n\n'
+
+
+@agents_bp.route('/personal/chat/stream', methods=['POST'])
+@unified_auth_required
+def send_personal_chat_stream():
+    """流式发言（SSE）。
+
+    事件：``delta``（正文增量）/ ``reasoning``（思考摘要）/ ``tool_start`` /
+    ``tool_result`` / ``round`` / ``message``（最终落库消息）/ ``error`` /
+    ``heartbeat``。前端用 fetch 流式读取（EventSource 不支持 POST）。
+    """
+    payload = _body()
+    try:
+        turn = _parse_turn(payload)
+        svc = _svc()
+        user = get_current_user()
+        with_tools = payload.get('with_tools', True) is not False
+    except PersonalAgentError as e:
+        return _error(e)
+
+    def _generate():
+        try:
+            for name, data in svc.stream(user, turn, with_tools=with_tools):
+                yield _sse(name, data)
+        except PersonalAgentError as e:
+            yield _sse('error', {'message': str(e), 'code': e.code.value})
+        except Exception as e:  # noqa: BLE001 — 流已开始，只能用事件报错
+            yield _sse('error', {'message': str(e)[:500], 'code': 'internal_error'})
+        yield _sse('done', {})
+
+    return Response(stream_with_context(_generate()), mimetype='text/event-stream',
+                    headers={'Cache-Control': 'no-cache',
+                             'X-Accel-Buffering': 'no',
+                             'Connection': 'keep-alive'})
 
 
 @agents_bp.route('/personal/chat/digest', methods=['POST'])

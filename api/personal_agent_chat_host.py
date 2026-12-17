@@ -92,6 +92,132 @@ class PlatformLLMPort(LLMPort):
             finish_reason='tool_calls' if result.get('tool_calls') else 'stop',
         )
 
+    # ── 流式 ────────────────────────────────────────────────
+    def _stream_request(self, request: LLMRequest) -> Dict[str, Any]:
+        """构造 OpenAI 兼容流式请求（工具、思考摘要、用量都打开）。"""
+        try:
+            from models import SystemSettings
+            cfg = SystemSettings.get_llm_config() or {}
+        except Exception:  # noqa: BLE001
+            cfg = {}
+        if not (cfg.get('api_key') and cfg.get('api_base') and cfg.get('model')):
+            if env_llm_config_enabled():
+                cfg = env_llm_config()
+        if not (cfg.get('api_key') and cfg.get('api_base') and cfg.get('model')):
+            raise PersonalAgentError('LLM 未配置', ErrorCode.UNAVAILABLE,
+                                     details={'error_code': 'CONFIG_NOT_FOUND'})
+        messages: List[Dict[str, Any]] = []
+        if request.system:
+            messages.append({'role': 'system', 'content': request.system})
+        messages.extend(self._tool_aware_messages(request.messages))
+        payload: Dict[str, Any] = {
+            'model': cfg.get('model'),
+            'messages': messages,
+            'temperature': (request.temperature
+                            if request.temperature is not None
+                            else cfg.get('temperature', 0.7)),
+            'max_tokens': request.max_tokens or cfg.get('max_tokens', 2000),
+            'stream': True,
+            'stream_options': {'include_usage': True},
+        }
+        if request.tools:
+            payload['tools'] = [
+                {'type': 'function', 'function': spec.to_dict()}
+                for spec in request.tools
+            ]
+            payload['tool_choice'] = 'auto'
+        return {
+            'url': cfg.get('api_base', '').rstrip('/') + '/chat/completions',
+            'payload': payload,
+            'api_key': cfg.get('api_key', ''),
+            'model': cfg.get('model'),
+        }
+
+    def stream(self, request: LLMRequest):
+        """增量产出事件（形状见契约 ``StreamingLLMPort``）。
+
+        复用 ``llm_service`` 的限流/预算护栏：开工前先跑两道闸，超限直接抛
+        ``UNAVAILABLE``——流式不能绕开预算。
+        """
+        import json as _json
+        import requests as _requests
+        # 1) 预算/限流（与 call() 同一套护栏）
+        try:
+            from models import User
+            from services.ai.llm_service import collect_token_budget_violations
+            user = (db.session.get(User, self.user_id) if self.user_id else None)
+            workspace_ids = []
+            if user is not None:
+                from models import Organization, OrganizationMember
+                workspace_ids = [
+                    row[0] for row in db.session.query(OrganizationMember.organization_id)
+                    .filter(OrganizationMember.user_id == user.id).all()]
+                owned = [row[0] for row in db.session.query(Organization.id)
+                         .filter(Organization.owner_id == user.id).all()]
+                workspace_ids = list({int(w) for w in workspace_ids + owned if w})
+            violations = collect_token_budget_violations(workspace_ids) if workspace_ids else []
+        except Exception:  # noqa: BLE001 — 护栏查询失败不阻断（与 call() 一致）
+            violations = []
+        if violations:
+            top = violations[0]
+            raise PersonalAgentError(
+                f"工作区 token 预算超限：{top['used']}/{top['limit']}（{top['period']}）",
+                ErrorCode.UNAVAILABLE,
+                details={'error_code': 'BUDGET_EXCEEDED'})
+
+        spec = self._stream_request(request)
+        headers = {'Authorization': f'Bearer {spec["api_key"]}',
+                   'Content-Type': 'application/json'}
+        try:
+            with _requests.post(spec['url'], headers=headers,
+                                json=spec['payload'], stream=True,
+                                timeout=(30, 180)) as resp:
+                if resp.status_code != 200:
+                    detail = (resp.text or '')[:300]
+                    raise PersonalAgentError(
+                        f'模型返回 {resp.status_code}: {detail}',
+                        ErrorCode.UNAVAILABLE)
+                yield ('meta', {'model': spec['model']})
+                # 按**字节流**解 SSE：requests 的 decode_unicode=True 会按行硬解
+                # UTF-8，上游把中文拆到相邻两行时会被解成乱码（å‘¨äº”）。
+                # 这里自己按 \n 切帧、按 data: 拼 payload，整帧完整后再解码。
+                pending = b''
+                data_lines: List[str] = []
+                it = resp.raw.stream(8192, decode_content=True)
+                for chunk in it:
+                    if not chunk:
+                        continue
+                    pending += chunk
+                    while b'\n' in pending:
+                        raw_line, pending = pending.split(b'\n', 1)
+                        line = raw_line.decode('utf-8', errors='replace').rstrip('\r')
+                        if not line:
+                            if not data_lines:
+                                continue
+                            data = '\n'.join(data_lines)
+                            data_lines = []
+                            if data == '[DONE]':
+                                return
+                            try:
+                                parsed = _json.loads(data)
+                            except _json.JSONDecodeError:
+                                continue
+                            if parsed.get('usage'):
+                                yield ('usage', parsed['usage'])
+                            choice = (parsed.get('choices') or [{}])[0] or {}
+                            delta = choice.get('delta') or {}
+                            if delta.get('reasoning_content'):
+                                yield ('reasoning_delta', delta['reasoning_content'])
+                            if delta.get('content'):
+                                yield ('text_delta', delta['content'])
+                            for tc in delta.get('tool_calls') or ():
+                                yield ('tool_call_delta', tc)
+                            continue
+                        if line.startswith('data:'):
+                            data_lines.append(line[5:].lstrip(' '))
+        except _requests.RequestException as exc:
+            raise PersonalAgentError(f'模型连接失败：{exc}', ErrorCode.UNAVAILABLE)
+
     @staticmethod
     def _tool_aware_messages(messages) -> List[Dict[str, Any]]:
         """把契约消息（含 assistant.tool_calls / tool 结果）序列化成请求形状。
@@ -196,6 +322,15 @@ _TASK_TOOLS: tuple = (
         },
     ),
     LLMToolSpec(
+        name='get_task',
+        description='读取你名下某条任务详情（正文、状态、优先级、截止）。动手改完后用它回读核实。',
+        parameters={
+            'type': 'object',
+            'properties': {'task_id': {'type': 'integer', 'description': '任务 ID'}},
+            'required': ['task_id'],
+        },
+    ),
+    LLMToolSpec(
         name='list_my_tasks',
         description='列出你名下（或你参与的项目里）最近的任务与状态。',
         parameters={
@@ -223,6 +358,7 @@ class PlatformToolHost(ToolHost):
                                            'list_my_tasks': self._list_my_tasks,
                                            'current_time': self._current_time,
                                            'update_task': self._update_task,
+                                           'get_task': self._get_task,
                                        })
 
     def specs(self):
@@ -301,6 +437,23 @@ class PlatformToolHost(ToolHost):
             lines.append(f'- #{t.id} {t.title}（{_enum(t.status)}，{_enum(t.priority)}{due}）')
         return '\n'.join(lines)
 
+
+    def _get_task(self, arguments: Dict[str, Any]) -> str:
+        Task = _models.Task
+        task_id = arguments.get('task_id')
+        if task_id is None:
+            raise PersonalAgentError('task_id is required')
+        task = db.session.get(Task, int(task_id))
+        if task is None or int(task.owner_id or 0) != int(self.user.id):
+            raise PersonalAgentError(f'任务 #{task_id} 不存在或不属于你',
+                                     ErrorCode.NOT_FOUND)
+        due = task.due_date.strftime('%Y-%m-%d') if task.due_date else '无'
+        content = (task.content or '').strip()
+        if len(content) > 1500:
+            content = content[:1500] + '…'
+        return (f'#{task.id} {task.title}\n状态：{_enum(task.status)}｜'
+                f'优先级：{_enum(task.priority)}｜截止：{due}\n'
+                f'正文：\n{content or "（空）"}')
 
     def _current_time(self, arguments: Dict[str, Any]) -> str:
         now = datetime.now()
@@ -440,6 +593,16 @@ class _ChatAdapter:
         reply = chat.send(profile, owner, turn, llm=llm, tool_host=host)
         _notify_sse(owner, reply)
         return reply
+
+    def stream(self, user, turn, *, with_tools: bool = True):
+        """流式发言：产出 ``(event_name, payload)``（合同见 ``stream_reply``）。"""
+        owner, profile = self._profile()
+        llm = PlatformLLMPort(owner.id)
+        host = PlatformToolHost(owner, profile) if with_tools else chat.HostToolHost(
+            profile, owner, extra_tools=())
+        for name, payload in chat.stream_reply(profile, owner, turn, llm=llm,
+                                               tool_host=host):
+            yield name, payload
 
     def run_digest(self, user, *, force: bool = False):
         owner, profile = self._profile()
