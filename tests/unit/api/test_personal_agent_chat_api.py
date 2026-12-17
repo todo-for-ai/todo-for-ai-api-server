@@ -1,0 +1,299 @@
+"""Personal Agent 对话 API 测试（api/agents/personal_chat.py + api/agent_personal_chat.py）。
+
+覆盖：模型状态探测、会话 CRUD、先落库后回复、工具（建任务）真实动作、
+平台模型失败留痕、digest、agent 会话运行时发言。
+
+约定：不依赖外部模型；``PlatformLLMPort`` 用脚本化替身注入。
+"""
+
+import itertools
+import json
+import uuid
+
+import pytest
+
+BASE_URL = "/todo-for-ai/api/v1"
+_TASK_ID = itertools.count(9_300_001)
+
+
+def _headers(user):
+    from flask_jwt_extended import create_access_token
+    return {"Authorization": f"Bearer {create_access_token(identity=str(user.id))}"}
+
+
+def _make_user(db_session, prefix="pa_chat"):
+    from models import User
+    user = User(username=f"{prefix}_{uuid.uuid4().hex[:8]}",
+                email=f"{prefix}_{uuid.uuid4().hex[:6]}@t.io", name="对话用户")
+    db_session.add(user)
+    db_session.commit()
+    return user
+
+
+def _make_org(db_session, owner):
+    from models import Organization, OrganizationMember, OrganizationMemberStatus
+    org = Organization(owner_id=owner.id, name=f"org_{uuid.uuid4().hex[:6]}",
+                       slug=f"org-{uuid.uuid4().hex[:10]}")
+    db_session.add(org)
+    db_session.commit()
+    db_session.add(OrganizationMember(
+        organization_id=org.id, user_id=owner.id,
+        status=OrganizationMemberStatus.ACTIVE))
+    db_session.commit()
+    return org
+
+
+def _make_project(db_session, owner, org):
+    from models import Project
+    project = Project(name=f"proj_{uuid.uuid4().hex[:6]}", owner_id=owner.id,
+                      organization_id=org.id, status="ACTIVE")
+    db_session.add(project)
+    db_session.commit()
+    return project
+
+
+def _provision(client, user):
+    resp = client.get(f"{BASE_URL}/agents/personal", headers=_headers(user))
+    assert resp.status_code == 200, resp.get_json()
+    return resp.get_json()["data"]
+
+
+class ScriptedLLM:
+    """替换 ``PlatformLLMPort.complete``：按脚本出结果，不联网。"""
+
+    def __init__(self, steps):
+        self.steps = list(steps)
+        self.requests = []
+
+    def complete(self, request):
+        from personal_agent.contracts_chat import LLMResult
+        self.requests.append(request)
+        if not self.steps:
+            return LLMResult(text="（脚本结束）", model="scripted")
+        step = self.steps.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+    def _install(self, monkeypatch):
+        from api import personal_agent_chat_host as host
+        monkeypatch.setattr(host.PlatformLLMPort, "complete",
+                            lambda _self, request: self.complete(request))
+        return self
+
+
+def user_org_project(db_session):
+    user = _make_user(db_session)
+    org = _make_org(db_session, user)
+    project = _make_project(db_session, user, org)
+    return user, org, project
+
+
+# ── 模型状态 ─────────────────────────────────────────────────────
+
+def test_chat_status_never_leaks_key(client, db_session, monkeypatch):
+    from models import SystemSettings
+    user, _, _ = _make_model_ready(db_session)
+    # 加密依赖 SECRET_ENCRYPTION_KEY，测试环境不要求真实加密：直接写明文行
+    from models import db as _db
+    SystemSettings.set_setting('llm_config', {
+        "provider": "openai", "api_base": "https://api.example.com/v1",
+        "api_key": "sk-secret-should-never-appear", "model": "gpt-test",
+    }, encrypt=False)
+    resp = client.get(f"{BASE_URL}/agents/personal/chat/status",
+                      headers=_headers(user))
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["data"]["configured"] is True
+    assert body["data"]["model"] == "gpt-test"
+    assert "sk-secret-should-never-appear" not in json.dumps(body)
+
+
+def _make_model_ready(db_session):
+    user = _make_user(db_session)
+    _make_org(db_session, user)
+    return user, None, None
+
+
+# ── 会话 ─────────────────────────────────────────────────────────
+
+def test_conversation_crud(client, db_session):
+    user, _, _ = _make_model_ready(db_session)
+    _provision(client, user)
+    resp = client.post(f"{BASE_URL}/agents/personal/conversations",
+                       json={"title": "周报助手", "kind": "chat"},
+                       headers=_headers(user))
+    assert resp.status_code == 201, resp.get_json()
+    conv_id = resp.get_json()["data"]["id"]
+
+    listing = client.get(f"{BASE_URL}/agents/personal/conversations",
+                         headers=_headers(user)).get_json()
+    assert listing["data"]["pagination"]["total"] == 1
+
+    assert client.delete(f"{BASE_URL}/agents/personal/conversations/{conv_id}",
+                         headers=_headers(user)).status_code == 200
+    again = client.get(f"{BASE_URL}/agents/personal/conversations",
+                       headers=_headers(user)).get_json()
+    assert again["data"]["pagination"]["total"] == 0
+
+
+def test_unknown_kind_rejected(client, db_session):
+    user, _, _ = _make_model_ready(db_session)
+    _provision(client, user)
+    resp = client.post(f"{BASE_URL}/agents/personal/conversations",
+                       json={"kind": "weird"}, headers=_headers(user))
+    assert resp.status_code == 400
+
+
+# ── 发言 ─────────────────────────────────────────────────────────
+
+def test_chat_persists_turn_and_returns_reply(client, db_session, monkeypatch):
+    from personal_agent.contracts_chat import LLMResult
+    ScriptedLLM([LLMResult(text="我来帮你安排。", model="scripted")])._install(monkeypatch)
+    user, _, _ = _make_model_ready(db_session)
+    _provision(client, user)
+
+    resp = client.post(f"{BASE_URL}/agents/personal/chat",
+                       json={"text": "帮我规划一下本周的开发任务"}, headers=_headers(user))
+    assert resp.status_code == 200, resp.get_json()
+    data = resp.get_json()["data"]
+    assert data["conversation"]["title"].startswith("帮我规划")
+    assert data["user_message"]["role"] == "user"
+    assert data["assistant_message"]["content"] == "我来帮你安排。"
+
+    conv_id = data["conversation"]["id"]
+    msgs = client.get(
+        f"{BASE_URL}/agents/personal/conversations/{conv_id}/messages",
+        headers=_headers(user)).get_json()["data"]["items"]
+    assert [m["role"] for m in msgs] == ["user", "assistant"]
+
+    # 同一会话继续对话（带 conversation_id）
+    resp2 = client.post(f"{BASE_URL}/agents/personal/chat",
+                        json={"text": "具体到上午", "conversation_id": conv_id},
+                        headers=_headers(user))
+    assert resp2.status_code == 200
+    assert resp2.get_json()["data"]["conversation"]["id"] == conv_id
+
+
+def test_chat_requires_text(client, db_session):
+    user, _, _ = _make_model_ready(db_session)
+    _provision(client, user)
+    resp = client.post(f"{BASE_URL}/agents/personal/chat",
+                       json={"text": "   "}, headers=_headers(user))
+    assert resp.status_code == 400
+
+
+def test_chat_llm_failure_keeps_user_message(client, db_session, monkeypatch):
+    from personal_agent.contracts_chat import LLMResult
+    from personal_agent.contracts import ErrorCode, PersonalAgentError
+    ScriptedLLM([PersonalAgentError("upstream down", ErrorCode.UNAVAILABLE)])._install(monkeypatch)
+    user, _, _ = _make_model_ready(db_session)
+    _provision(client, user)
+
+    resp = client.post(f"{BASE_URL}/agents/personal/chat",
+                       json={"text": "在不在"}, headers=_headers(user))
+    assert resp.status_code == 200
+    data = resp.get_json()["data"]
+    assert data["user_message"]["content"] == "在不在"
+    assert data["assistant_message"]["status"] == "failed"
+    assert "upstream down" in data["assistant_message"]["metadata"]["error"]
+
+
+# ── 工具：真实建任务 ─────────────────────────────────────────────
+
+def test_tool_create_task_hits_platform(client, db_session, monkeypatch):
+    from personal_agent.contracts_chat import LLMResult, ToolCall
+    from models import Task
+    user, org, project = user_org_project(db_session)
+
+    # 设置默认项目，工具不需要显式 project_id
+    client.put(f"{BASE_URL}/agents/personal",
+               json={"default_project_id": project.id}, headers=_headers(user))
+    ScriptedLLM([
+        LLMResult(text="", tool_calls=(ToolCall(
+            name="create_task", call_id="c1",
+            arguments={"title": "写周报", "content": "整理本周进展",
+                       "priority": "high"}),)),
+        LLMResult(text="已建好任务「写周报」。", model="scripted"),
+    ])._install(monkeypatch)
+
+    resp = client.post(f"{BASE_URL}/agents/personal/chat",
+                       json={"text": "帮我建一个写周报的任务"}, headers=_headers(user))
+    assert resp.status_code == 200, resp.get_json()
+    data = resp.get_json()["data"]
+    call = data["assistant_message"]["tool_calls"][0]
+    assert call["name"] == "create_task" and call["status"] == "ok"
+    assert "已创建任务" in call["result"]
+
+    task = Task.query.filter_by(title="写周报", project_id=project.id).first()
+    assert task is not None
+    assert task.owner_id == project.owner_id
+
+
+def test_tool_create_task_without_project_is_rejected(client, db_session, monkeypatch):
+    from personal_agent.contracts_chat import LLMResult, ToolCall
+    user, _, _ = _make_model_ready(db_session)
+    _provision(client, user)
+    ScriptedLLM([
+        LLMResult(text="", tool_calls=(ToolCall(
+            name="create_task", call_id="c1", arguments={"title": "无项目任务"}),)),
+        LLMResult(text="没有默认项目，建不了。", model="scripted"),
+    ])._install(monkeypatch)
+
+    resp = client.post(f"{BASE_URL}/agents/personal/chat",
+                       json={"text": "建个任务"}, headers=_headers(user))
+    call = resp.get_json()["data"]["assistant_message"]["tool_calls"][0]
+    assert call["status"] == "error"
+    assert "默认项目" in call["error"] or "项目" in call["error"]
+
+
+# ── digest ───────────────────────────────────────────────────────
+
+def test_digest_pushes_once(client, db_session, monkeypatch):
+    from personal_agent.contracts_chat import LLMResult
+    ScriptedLLM([LLMResult(text="今天有 1 件要处理的事。", model="scripted")])._install(monkeypatch)
+    user, org, project = user_org_project(db_session)
+    profile = _provision(client, user)
+    agent_id = profile["agent_id"]
+
+    from models import PersonalAgentMessage
+    db_session.add(PersonalAgentMessage(
+        from_user_id=user.id, from_agent_id=agent_id,
+        to_user_id=user.id, to_agent_id=agent_id, content="在吗"))
+    db_session.commit()
+
+    first = client.post(f"{BASE_URL}/agents/personal/chat/digest",
+                        json={}, headers=_headers(user))
+    assert first.status_code == 200
+    assert first.get_json()["data"]["pushed"] is True
+
+    second = client.post(f"{BASE_URL}/agents/personal/chat/digest",
+                         json={}, headers=_headers(user))
+    assert second.get_json()["data"]["pushed"] is False
+
+    forced = client.post(f"{BASE_URL}/agents/personal/chat/digest",
+                         json={"force": True}, headers=_headers(user))
+    assert forced.get_json()["data"]["pushed"] is True
+
+
+# ── 运行时视角 ──────────────────────────────────────────────────
+
+def test_agent_session_can_talk_in_conversation(client, db_session, monkeypatch):
+    from personal_agent.contracts_chat import LLMResult
+    ScriptedLLM([LLMResult(text="我是你的个人代理。", model="scripted")])._install(monkeypatch)
+    user, org, project = user_org_project(db_session)
+    profile = _provision(client, user)
+
+    from models import Agent, AgentSession
+    agent = db_session.get(Agent, profile["agent_id"])
+    assert agent is not None
+    row, raw = AgentSession.create_session(
+        agent_id=agent.id, workspace_id=org.id, ttl_seconds=900)
+    db_session.add(row)
+    db_session.commit()
+
+    headers = {"Authorization": f"Bearer {raw}"}
+    resp = client.post(f"{BASE_URL}/agent/personal/chat",
+                       json={"text": "汇报一下今天"}, headers=headers)
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["data"]["assistant_message"]["content"] == "我是你的个人代理。"

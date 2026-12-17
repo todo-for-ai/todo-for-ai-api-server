@@ -1,0 +1,203 @@
+"""Personal Agent 对话 HTTP 端点。
+
+挂在本平台既有的 ``agents_bp``（前缀 ``/todo-for-ai/api/v1/agents``）下，
+路径与平台其它个人代理端点同族::
+
+    用户视角
+    GET    /personal/chat/status          模型是否就绪（绝不返回密钥）
+    GET    /personal/conversations        会话列表
+    POST   /personal/conversations        新建会话
+    DELETE /personal/conversations/<id>   删除会话
+    GET    /personal/conversations/<id>/messages   消息（支持 after_id 增量）
+    POST   /personal/chat                 发言（落库 → 调模型 → 回包）
+    POST   /personal/chat/digest          主动推送收件箱摘要
+
+    运行时视角（agent 会话鉴权）
+    POST   /agent/personal/chat           以个人代理身份发言（宿主工具受限）
+
+响应沿用平台 ``ApiResponse`` 信封；错误仍由契约码映射（与既有个人代理端点一致）。
+"""
+
+from __future__ import annotations
+
+from flask import request
+
+from personal_agent.contracts import ErrorCode, PersonalAgentError
+from personal_agent.contracts_chat import ChatTurn
+
+from ._shared import agents_bp, ApiResponse, get_current_user, unified_auth_required
+from . import personal as _personal
+from .. import personal_agent_chat_host as chat_host
+
+
+def _body():
+    payload = request.get_json(silent=True) if request.is_json else None
+    return payload if isinstance(payload, dict) else {}
+
+
+def _int_arg(name, default=None):
+    value = request.args.get(name)
+    if value in (None, ''):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise PersonalAgentError(f'{name} must be an integer')
+
+
+def _int_field(payload, name, required=False):
+    if name not in payload or payload[name] is None:
+        if required:
+            raise PersonalAgentError(f'{name} is required')
+        return None
+    try:
+        return int(payload[name])
+    except (TypeError, ValueError):
+        raise PersonalAgentError(f'{name} must be an integer')
+
+
+def _unknown(payload, allowed):
+    unknown = sorted(set(payload) - set(allowed))
+    if unknown:
+        raise PersonalAgentError(f'unknown fields: {", ".join(unknown)}')
+
+
+def _svc():
+    return chat_host.service_for(get_current_user())
+
+
+def _error(exc):
+    return _personal._error(exc)
+
+
+# ── 模型状态 ──────────────────────────────────────────────────────
+
+@agents_bp.route('/personal/chat/status', methods=['GET'])
+@unified_auth_required
+def personal_chat_status():
+    return ApiResponse.success(chat_host.describe_llm_status(),
+                               'Personal agent chat status').to_response()
+
+
+# ── 会话 ──────────────────────────────────────────────────────────
+
+@agents_bp.route('/personal/conversations', methods=['GET'])
+@unified_auth_required
+def list_personal_conversations():
+    try:
+        data = _svc().list_conversations(
+            get_current_user(),
+            kind=request.args.get('kind') or None,
+            task_id=_int_arg('task_id'),
+            page=_int_arg('page', 1) or 1,
+            per_page=_int_arg('per_page', 20) or 20,
+        )
+        return ApiResponse.success(data, 'Conversations retrieved').to_response()
+    except PersonalAgentError as e:
+        return _error(e)
+
+
+@agents_bp.route('/personal/conversations', methods=['POST'])
+@unified_auth_required
+def create_personal_conversation():
+    try:
+        payload = _body()
+        _unknown(payload, {'title', 'kind', 'task_id', 'project_id', 'metadata'})
+        meta = payload.get('metadata') or {}
+        if not isinstance(meta, dict):
+            raise PersonalAgentError('metadata must be an object')
+        conversation = _svc().create_conversation(
+            get_current_user(),
+            title=payload.get('title'),
+            kind=payload.get('kind') or 'chat',
+            task_id=_int_field(payload, 'task_id'),
+            project_id=_int_field(payload, 'project_id'),
+            metadata=meta,
+        )
+        return ApiResponse.success(conversation.to_dict(), 'Conversation created',
+                                   code=201).to_response()
+    except PersonalAgentError as e:
+        return _error(e)
+
+
+@agents_bp.route('/personal/conversations/<int:conversation_id>', methods=['DELETE'])
+@unified_auth_required
+def delete_personal_conversation(conversation_id: int):
+    try:
+        if not _svc().delete_conversation(get_current_user(), conversation_id):
+            return ApiResponse.not_found('conversation not found').to_response()
+        return ApiResponse.success({'id': conversation_id, 'deleted': True},
+                                   'Conversation deleted').to_response()
+    except PersonalAgentError as e:
+        return _error(e)
+
+
+@agents_bp.route('/personal/conversations/<int:conversation_id>/messages',
+                 methods=['GET'])
+@unified_auth_required
+def list_personal_conversation_messages(conversation_id: int):
+    try:
+        rows = _svc().list_messages(
+            get_current_user(), conversation_id,
+            after_id=_int_arg('after_id'),
+            limit=_int_arg('limit', 50) or 50,
+        )
+        items = [row.to_dict() for row in rows]
+        return ApiResponse.success({'items': items, 'total': len(items)},
+                                   'Messages retrieved').to_response()
+    except PersonalAgentError as e:
+        return _error(e)
+
+
+# ── 发言 ──────────────────────────────────────────────────────────
+
+def _parse_turn(payload):
+    _unknown(payload, {'text', 'conversation_id', 'task_id', 'project_id',
+                       'attachments', 'metadata', 'with_tools'})
+    text = (payload.get('text') or '').strip()
+    if not text:
+        raise PersonalAgentError('text is required')
+    attachments = payload.get('attachments') or []
+    if not isinstance(attachments, list):
+        raise PersonalAgentError('attachments must be an array')
+    meta = payload.get('metadata') or {}
+    if not isinstance(meta, dict):
+        raise PersonalAgentError('metadata must be an object')
+    return ChatTurn(
+        text=text,
+        conversation_id=_int_field(payload, 'conversation_id'),
+        task_id=_int_field(payload, 'task_id'),
+        project_id=_int_field(payload, 'project_id'),
+        attachments=attachments,
+        metadata=meta,
+    )
+
+
+@agents_bp.route('/personal/chat', methods=['POST'])
+@unified_auth_required
+def send_personal_chat():
+    try:
+        payload = _body()
+        turn = _parse_turn(payload)
+        reply = _svc().send(get_current_user(), turn,
+                            with_tools=payload.get('with_tools', True) is not False)
+        return ApiResponse.success(reply.to_dict(), 'Reply generated').to_response()
+    except PersonalAgentError as e:
+        return _error(e)
+
+
+@agents_bp.route('/personal/chat/digest', methods=['POST'])
+@unified_auth_required
+def personal_chat_digest():
+    try:
+        payload = _body()
+        _unknown(payload, {'force'})
+        reply = _svc().run_digest(get_current_user(), force=payload.get('force') is True)
+        if reply is None:
+            return ApiResponse.success({'pushed': False},
+                                       'Nothing to report').to_response()
+        data = reply.to_dict()
+        data['pushed'] = True
+        return ApiResponse.success(data, 'Digest pushed').to_response()
+    except PersonalAgentError as e:
+        return _error(e)

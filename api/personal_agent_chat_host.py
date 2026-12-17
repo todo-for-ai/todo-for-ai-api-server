@@ -1,0 +1,518 @@
+"""Personal Agent 对话宿主适配（api 层）。
+
+把独立包里的对话契约接到本平台：
+
+- ``llm_port``：走平台自带的 LLM 配置（``SystemSettings.get_llm_config``，
+  OpenAI 兼容 ``/chat/completions``），并复用 ``services.ai.llm_service`` 的
+  限流/预算/审计编排 —— 因此个人助理的调用与平台其他 AI 功能**同一套计量**，
+  不会绕开工作区 token 预算。
+- ``tool_host``：默认工具之外，注入本平台真正能「动手」的动作：
+  ``create_task``（在用户可访问的项目里建任务）、``list_my_tasks``。
+- ``SEED``：对话落库后通过现有 SSE 通道把 ``personal_agent.chat`` 事件推给
+  前端，页面不用轮询。
+
+本模块刻意不含业务规则：会话/消息/工具循环都在 ``personal_agent.platform.chat_service``。
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+from flask import g
+
+from personal_agent.contracts import ErrorCode, PersonalAgentError
+from personal_agent.contracts_chat import (
+    LLMRequest,
+    LLMResult,
+    LLMPort,
+    LLMToolSpec,
+    ToolCall,
+    ToolHost,
+)
+from personal_agent.platform import chat_service as chat
+
+from models import db
+from services.ai.llm_service import llm_service
+
+import models as _models
+
+
+# ---------------------------------------------------------------------------
+# LLM 端口：平台自带 LLM（OpenAI 兼容），复用限流/预算/审计
+# ---------------------------------------------------------------------------
+
+class PlatformLLMPort(LLMPort):
+    """把 ``LLMRequest`` 转成平台 OpenAI 兼容调用，并返回结构化结果。
+
+    ``service`` 默认是 ``services.ai.llm_service.llm_service``（可在测试里注入
+    假的 ``call``）。模型/温度/上限来自平台 LLM 配置；用户在请求里覆盖上限时
+    也受同一套预算护栏。
+    """
+
+    def __init__(self, user_id: int = 0, *, service=None, feature: str = 'personal_agent_chat'):
+        self.user_id = int(user_id or 0)
+        self.service = service or ConfigAwareLLMService()
+        self.feature = feature
+
+    def complete(self, request: LLMRequest) -> LLMResult:
+        messages: List[Dict[str, Any]] = []
+        if request.system:
+            messages.append({'role': 'system', 'content': request.system})
+        messages.extend(self._tool_aware_messages(request.messages))
+
+        call_kwargs: Dict[str, Any] = dict(
+            feature=self.feature,
+            messages=messages,
+            user_id=self.user_id,
+            use_cache=False,  # 对话不缓存：同一句话在不同语境下答案不同
+            cache_params=None,
+            temperature=request.temperature,
+            max_tokens=request.max_tokens,
+        )
+        if request.tools:
+            call_kwargs['tools'] = [
+                {'type': 'function', 'function': spec.to_dict()}
+                for spec in request.tools
+            ]
+        result = self.service.call(**call_kwargs)
+        if not result.get('success'):
+            raise PersonalAgentError(
+                result.get('error') or 'LLM call failed',
+                ErrorCode.UNAVAILABLE,
+                details={'error_code': result.get('error_code')},
+            )
+        return LLMResult(
+            text=result.get('data') or '',
+            tool_calls=_tool_calls_from_openai(result.get('tool_calls')),
+            model=result.get('model'),
+            tokens_in=(result.get('usage') or {}).get('prompt_tokens'),
+            tokens_out=(result.get('usage') or {}).get('completion_tokens'),
+            finish_reason='tool_calls' if result.get('tool_calls') else 'stop',
+        )
+
+    @staticmethod
+    def _tool_aware_messages(messages) -> List[Dict[str, Any]]:
+        """把契约消息（含 assistant.tool_calls / tool 结果）序列化成请求形状。
+
+        ``services.ai`` 目前只转发 role/content；工具循环需要把
+        ``tool_calls`` 与 ``tool_call_id`` 也带上，否则模型看不到自己上次的
+        工具请求与结果。这里只做透传，不做改写。
+        """
+        out: List[Dict[str, Any]] = []
+        for m in messages or ():
+            item = {'role': m.get('role') or 'user', 'content': m.get('content') or ''}
+            if m.get('tool_calls'):
+                item['tool_calls'] = m['tool_calls']
+            if m.get('tool_call_id'):
+                item['tool_call_id'] = m['tool_call_id']
+            if m.get('name'):
+                item['name'] = m['name']
+            out.append(item)
+        return out
+
+
+class ConfigAwareLLMService:
+    """包装平台 ``LLMService``：数据库没配 LLM 时退回环境变量配置。
+
+    计费/审计仍走原服务；只是 ``_get_config`` 少一层「没配就不给用」的拦截，
+    让本地/演示也能用 env 指定的模型。
+    """
+
+    def __init__(self, inner=None):
+        self._inner = inner or llm_service
+
+    def call(self, **kwargs):
+        import os
+        try:
+            from models import SystemSettings
+            configured = bool((SystemSettings.get_llm_config() or {}).get('api_key'))
+        except Exception:  # noqa: BLE001
+            configured = False
+        if configured:
+            return self._inner.call(**kwargs)
+        cfg = env_llm_config()
+        if not (cfg.get('api_key') and cfg.get('api_base') and cfg.get('model')):
+            return self._inner.call(**kwargs)
+
+        saved = self._inner._get_config
+
+        def _override():
+            return dict(cfg)
+
+        self._inner._get_config = _override
+        try:
+            return self._inner.call(**kwargs)
+        finally:
+            self._inner._get_config = saved
+
+
+# ---------------------------------------------------------------------------
+# 工具宿主：平台动作（建任务 / 列任务）
+# ---------------------------------------------------------------------------
+
+_TASK_TOOLS: tuple = (
+    LLMToolSpec(
+        name='create_task',
+        description='在你的某个项目里创建一条新任务。标题必填；'
+                    'content 用 Markdown 写清楚背景/步骤/验收标准。',
+        parameters={
+            'type': 'object',
+            'properties': {
+                'title': {'type': 'string', 'description': '任务标题（简洁明确）'},
+                'content': {'type': 'string', 'description': '任务正文（Markdown）'},
+                'project_id': {'type': 'integer', 'description': '项目 ID；不给则用默认项目'},
+                'priority': {
+                    'type': 'string',
+                    'enum': ['low', 'medium', 'high', 'urgent'],
+                    'description': '优先级，默认 medium',
+                },
+                'due_date': {'type': 'string', 'description': 'ISO 日期，如 2026-12-20'},
+            },
+            'required': ['title'],
+        },
+    ),
+    LLMToolSpec(
+        name='current_time',
+        description='获取服务器当前日期时间（含星期几与时区）。涉及「本周五」「明天」等相对时间时先调用它。',
+        parameters={'type': 'object', 'properties': {}},
+    ),
+    LLMToolSpec(
+        name='update_task',
+        description='更新你名下某条任务的字段：标题、正文、状态、优先级、截止日期。',
+        parameters={
+            'type': 'object',
+            'properties': {
+                'task_id': {'type': 'integer', 'description': '任务 ID'},
+                'title': {'type': 'string'},
+                'content': {'type': 'string'},
+                'status': {'type': 'string',
+                           'enum': ['todo', 'in_progress', 'review', 'done', 'blocked']},
+                'priority': {'type': 'string', 'enum': ['low', 'medium', 'high', 'urgent']},
+                'due_date': {'type': 'string', 'description': 'ISO 日期，如 2026-12-19'},
+            },
+            'required': ['task_id'],
+        },
+    ),
+    LLMToolSpec(
+        name='list_my_tasks',
+        description='列出你名下（或你参与的项目里）最近的任务与状态。',
+        parameters={
+            'type': 'object',
+            'properties': {
+                'status': {'type': 'string',
+                           'description': '只看某个状态：todo/in_progress/review/done/blocked'},
+                'limit': {'type': 'integer', 'minimum': 1, 'maximum': 20},
+            },
+        },
+    ),
+)
+
+
+class PlatformToolHost(ToolHost):
+    """在默认工具（收件箱/记忆）之上，追加平台动作。"""
+
+    def __init__(self, user, profile):
+        self.user = user
+        self.profile = profile
+        self._base = chat.HostToolHost(profile, user,
+                                       extra_tools=_TASK_TOOLS,
+                                       extra_runners={
+                                           'create_task': self._create_task,
+                                           'list_my_tasks': self._list_my_tasks,
+                                           'current_time': self._current_time,
+                                           'update_task': self._update_task,
+                                       })
+
+    def specs(self):
+        return self._base.specs()
+
+    def run(self, name: str, arguments: Dict[str, Any]) -> str:
+        return self._base.run(name, arguments)
+
+    # ── 动作实现 ───────────────────────────────────────────
+    def _resolve_project(self, project_id) -> Any:
+        Project = _models.Project
+        if project_id is not None:
+            project = db.session.get(Project, int(project_id))
+            if project is None:
+                raise PersonalAgentError(f'项目 {project_id} 不存在', ErrorCode.NOT_FOUND)
+        elif getattr(self.profile, 'default_project_id', None):
+            project = db.session.get(Project, int(self.profile.default_project_id))
+            if project is None:
+                raise PersonalAgentError('默认项目不存在，请在个人代理设置里重新指定',
+                                         ErrorCode.NOT_FOUND)
+        else:
+            raise PersonalAgentError(
+                '没有指定项目；请在个人代理里设置默认项目，或在调用时给 project_id',
+                ErrorCode.INVALID_ARGUMENT)
+        if not _project_accessible(self.user, project):
+            raise PersonalAgentError('无权在该项目中创建任务', ErrorCode.ACCESS_DENIED)
+        return project
+
+    def _create_task(self, arguments: Dict[str, Any]) -> str:
+        Task = _models.Task
+        title = (arguments.get('title') or '').strip()
+        if not title:
+            raise PersonalAgentError('title is required')
+        project = self._resolve_project(arguments.get('project_id'))
+        content = (arguments.get('content') or '').strip()
+        priority = (arguments.get('priority') or 'medium').lower()
+        try:
+            task = Task.create(
+                project_id=project.id,
+                owner_id=project.owner_id,
+                title=title[:500],
+                content=content,
+                status=_models.TaskStatus.TODO,
+                priority=_models.TaskPriority(priority),
+                revision=1,
+                is_ai_task=False,
+                creator_id=self.user.id,
+                created_by=self.user.email,
+            )
+            db.session.flush()
+            project.last_activity_at = datetime.utcnow()
+            db.session.commit()
+        except ValueError:
+            db.session.rollback()
+            raise PersonalAgentError(f'未知优先级：{priority}')
+        return (f'已创建任务 #{task.id}「{task.title}」'
+                f'（项目 {project.id}，优先级 {priority}）')
+
+    def _list_my_tasks(self, arguments: Dict[str, Any]) -> str:
+        Task = _models.Task
+        limit = max(1, min(20, int(arguments.get('limit') or 8)))
+        query = Task.query.filter(Task.owner_id == int(self.user.id))
+        status = (arguments.get('status') or '').strip()
+        if status:
+            try:
+                query = query.filter(Task.status == _models.TaskStatus(status))
+            except ValueError:
+                raise PersonalAgentError(f'未知状态：{status}')
+        rows = query.order_by(Task.id.desc()).limit(limit).all()
+        if not rows:
+            return '（没有符合条件的任务）'
+        lines = []
+        for t in rows:
+            due = (f'，截止 {t.due_date.strftime("%Y-%m-%d")}'
+                   if getattr(t, 'due_date', None) else '，无截止日期')
+            lines.append(f'- #{t.id} {t.title}（{_enum(t.status)}，{_enum(t.priority)}{due}）')
+        return '\n'.join(lines)
+
+
+    def _current_time(self, arguments: Dict[str, Any]) -> str:
+        now = datetime.now()
+        weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+        return f'{now.strftime("%Y-%m-%d %H:%M")}（{weekdays[now.weekday()]}）'
+
+    def _update_task(self, arguments: Dict[str, Any]) -> str:
+        Task = _models.Task
+        task_id = arguments.get('task_id')
+        if task_id is None:
+            raise PersonalAgentError('task_id is required')
+        task = db.session.get(Task, int(task_id))
+        if task is None or int(task.owner_id or 0) != int(self.user.id):
+            raise PersonalAgentError(f'任务 #{task_id} 不存在或不属于你',
+                                     ErrorCode.NOT_FOUND)
+        changed = []
+        if arguments.get('title'):
+            task.title = str(arguments['title']).strip()[:500]
+            changed.append('标题')
+        if arguments.get('content') is not None:
+            task.content = str(arguments['content'])
+            changed.append('正文')
+        if arguments.get('priority'):
+            try:
+                task.priority = _models.TaskPriority(arguments['priority'])
+            except ValueError:
+                raise PersonalAgentError(f'未知优先级：{arguments["priority"]}')
+            changed.append(f'优先级={arguments["priority"]}')
+        if arguments.get('status'):
+            try:
+                task.status = _models.TaskStatus(arguments['status'])
+            except ValueError:
+                raise PersonalAgentError(f'未知状态：{arguments["status"]}')
+            changed.append(f'状态={arguments["status"]}')
+        if arguments.get('due_date'):
+            try:
+                task.due_date = datetime.fromisoformat(
+                    str(arguments['due_date']).replace('Z', '+00:00')).replace(tzinfo=None)
+            except ValueError:
+                raise PersonalAgentError(f'截止日期格式不对：{arguments["due_date"]}')
+            changed.append(f'截止={arguments["due_date"]}')
+        if not changed:
+            return '（没有需要更新的字段）'
+        task.revision = (task.revision or 1) + 1
+        db.session.commit()
+        return f'已更新任务 #{task.id}「{task.title}」：' + '、'.join(changed)
+
+
+def _tool_calls_from_openai(raw) -> tuple:
+    """OpenAI ``tool_calls`` → 契约 ``ToolCall``（参数是 JSON 字符串）。"""
+    calls = []
+    for i, item in enumerate(raw or ()):
+        if not isinstance(item, dict):
+            continue
+        fn = item.get('function') or {}
+        args = fn.get('arguments')
+        if isinstance(args, str):
+            try:
+                args = json.loads(args) if args.strip() else {}
+            except json.JSONDecodeError:
+                args = {'_raw': args}
+        calls.append(ToolCall(
+            name=fn.get('name') or '',
+            arguments=args if isinstance(args, dict) else {'_raw': args},
+            call_id=item.get('id') or f'call_{i}',
+        ))
+    return tuple(calls)
+
+
+def _project_accessible(user, project) -> bool:
+    try:
+        return bool(user.can_access_project(project))
+    except Exception:  # noqa: BLE001 — 某些宿主版本没有该方法
+        return project.owner_id == user.id
+
+
+def _enum(value) -> str:
+    return getattr(value, 'value', value)
+
+
+# ---------------------------------------------------------------------------
+# 服务门面：契约 / 宿主的粘合
+# ---------------------------------------------------------------------------
+
+def service_for(user) -> '_ChatAdapter':
+    return _ChatAdapter(user)
+
+
+def _clip(text: str, limit: int) -> str:
+    text = (text or '').strip()
+    return text[:limit] + ('…' if len(text) > limit else '')
+
+
+class _ChatAdapter:
+    """把 ``personal-agent`` 的对话函数包装成 ``PersonalAgentChatService`` 形状。"""
+
+    def __init__(self, user):
+        self.user = user
+
+    def _profile(self):
+        from . import personal_agent_host as host
+        _, profile = host.get_service()._owner_profile(
+            host.caller_from_user(self.user), provision=True)
+        return self.user, profile
+
+    # 会话 ---------------------------------------------------------
+    def list_conversations(self, user, *, kind=None, task_id=None,
+                           page=1, per_page=20):
+        _, profile = self._profile()
+        data = chat.list_conversations(profile, kind=kind, task_id=task_id,
+                                       page=page, per_page=per_page)
+        data['items'] = [c.to_dict() for c in data['items']]
+        return data
+
+    def create_conversation(self, user, *, title=None, kind='chat', task_id=None,
+                            project_id=None, metadata=None):
+        _, profile = self._profile()
+        return chat.create_conversation(profile, title=title, kind=kind,
+                                        task_id=task_id, project_id=project_id,
+                                        metadata=metadata)
+
+    def delete_conversation(self, user, conversation_id: int) -> bool:
+        _, profile = self._profile()
+        return chat.delete_conversation(profile, conversation_id)
+
+    def list_messages(self, user, conversation_id: int, *, after_id=None, limit=50):
+        _, profile = self._profile()
+        return chat.list_messages(profile, conversation_id,
+                                  after_id=after_id, limit=limit)
+
+    # 发言 ---------------------------------------------------------
+    def send(self, user, turn, *, with_tools: bool = True):
+        owner, profile = self._profile()
+        llm = PlatformLLMPort(owner.id)
+        host = PlatformToolHost(owner, profile) if with_tools else chat.HostToolHost(
+            profile, owner, extra_tools=())
+        reply = chat.send(profile, owner, turn, llm=llm, tool_host=host)
+        _notify_sse(owner, reply)
+        return reply
+
+    def run_digest(self, user, *, force: bool = False):
+        owner, profile = self._profile()
+        return chat.run_digest(profile, owner, PlatformLLMPort(owner.id), force=force)
+
+
+def _notify_sse(owner, reply) -> None:
+    """把新消息推到前端 SSE（失败不影响落库结果）。"""
+    try:
+        from api.agents._shared import flush_sse_notifications, _queue_sse
+        payload = {
+            'conversation_id': reply.conversation.id,
+            'message_id': reply.assistant_message.id,
+            'role': reply.assistant_message.role,
+            'status': reply.assistant_message.status,
+            'content': _clip(reply.assistant_message.content, 4000),
+        }
+        _queue_sse(owner.id, 'personal_agent.chat', payload)
+        flush_sse_notifications()
+    except Exception:  # noqa: BLE001 — SSE 是增强
+        pass
+
+
+# ---------------------------------------------------------------------------
+# 平台 LLM 配置缺失时的环境变量兜底（用于本地/演示起一个可用模型）
+# ---------------------------------------------------------------------------
+
+_ENV_LLM_KEYS = (
+    'PERSONAL_AGENT_LLM_BASE_URL', 'PERSONAL_AGENT_LLM_API_KEY',
+    'PERSONAL_AGENT_LLM_MODEL', 'PERSONAL_AGENT_LLM_TEMPERATURE',
+)
+
+
+def env_llm_config_enabled() -> bool:
+    import os
+    return bool(os.environ.get('PERSONAL_AGENT_LLM_BASE_URL')
+                and os.environ.get('PERSONAL_AGENT_LLM_MODEL'))
+
+
+def env_llm_config() -> Dict[str, Any]:
+    """从进程环境构造 LLM 配置（不落库、不打印密钥）。
+
+    用途：数据库里没有 ``llm_config`` 时（本地演示、临时联调），让个人助理
+    真的能用。生产应走管理员在系统设置里配置的平台 LLM 配置。
+    """
+    import os
+    return {
+        'provider': 'openai',
+        'api_base': os.environ.get('PERSONAL_AGENT_LLM_BASE_URL', '').rstrip('/'),
+        'api_key': os.environ.get('PERSONAL_AGENT_LLM_API_KEY', ''),
+        'model': os.environ.get('PERSONAL_AGENT_LLM_MODEL', ''),
+        'temperature': float(os.environ.get('PERSONAL_AGENT_LLM_TEMPERATURE', '0.6')),
+        'max_tokens': int(os.environ.get('PERSONAL_AGENT_LLM_MAX_TOKENS', '2000')),
+        'timeout': 120,
+    }
+
+
+def describe_llm_status() -> Dict[str, Any]:
+    """给前端展示的模型状态（绝不输出密钥）。"""
+    try:
+        from models import SystemSettings
+        config = SystemSettings.get_llm_config() or {}
+    except Exception:  # noqa: BLE001 — 表未建/无上下文
+        config = {}
+    source = 'system_settings'
+    if not config.get('api_key') or not config.get('api_base'):
+        if env_llm_config_enabled():
+            config = env_llm_config()
+            source = 'env'
+    return {
+        'configured': bool(config.get('api_key') and config.get('api_base')
+                           and config.get('model')),
+        'source': source,
+        'model': config.get('model'),
+        'provider': config.get('provider'),
+    }

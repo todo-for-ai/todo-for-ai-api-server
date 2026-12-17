@@ -230,3 +230,106 @@ class PersonalAgentDelegation(BaseModel):
         data['from_agent_name'] = self.from_agent.name if self.from_agent else None
         data['to_agent_name'] = self.to_agent.name if self.to_agent else None
         return data
+
+
+class PersonalAgentConversation(BaseModel):
+    """Personal Agent 与 owner 的一条对话线程。
+
+    一个用户可以有多个会话（普通聊天 / 围绕某个任务的讨论 / 每日提醒流）。
+    ``task_id`` / ``project_id`` 是可选的语境锚点，便于「就这条任务问问助理」
+    与按任务回看对话。
+    """
+
+    __tablename__ = 'personal_agent_conversations'
+    __table_args__ = (
+        Index('ix_personal_agent_conversations_user_kind', 'user_id', 'kind'),
+        Index('ix_personal_agent_conversations_task', 'task_id'),
+    )
+
+    user_id = Column(
+        Integer, ForeignKey('users.id'), nullable=False, index=True,
+        comment='会话归属用户',
+    )
+    agent_id = Column(
+        Integer, ForeignKey('agents.id'), nullable=False, index=True,
+        comment='对话的个人代理',
+    )
+    workspace_id = Column(
+        Integer, ForeignKey('organizations.id'), nullable=True,
+        comment='会话所在工作区（快照）',
+    )
+    title = Column(String(255), nullable=True, comment='会话标题')
+    kind = Column(
+        String(20), default='chat', nullable=False,
+        comment='chat / task / digest',
+    )
+    task_id = Column(
+        BigInteger, ForeignKey('tasks.id'), nullable=True,
+        comment='可选：围绕某个任务的讨论',
+    )
+    project_id = Column(
+        Integer, ForeignKey('projects.id'), nullable=True,
+        comment='可选：围绕某个项目',
+    )
+    last_message_at = Column(DateTime, nullable=True, comment='最后一条消息时间')
+    payload = Column(JSON, nullable=True, comment='附加元数据')
+
+    user = relationship('User', foreign_keys=[user_id])
+    agent = relationship('Agent', foreign_keys=[agent_id])
+    task = relationship('Task', foreign_keys=[task_id])
+
+    def to_dict(self):
+        data = super().to_dict()
+        data['last_message_at'] = (
+            self.last_message_at.isoformat() if self.last_message_at else None
+        )
+        return data
+
+
+class PersonalAgentChatMessage(BaseModel):
+    """会话中的一条消息。
+
+    ``tool_calls`` 记录助手这次动过的手（工具名/参数/结果/错误），
+    是「个人助理」可审计的抓手：前端可以折叠展示，运维可以回溯。
+    """
+
+    __tablename__ = 'personal_agent_chat_messages'
+    __table_args__ = (
+        Index('ix_personal_agent_chat_messages_conv', 'conversation_id', 'id'),
+        Index('ix_personal_agent_chat_messages_user', 'user_id', 'id'),
+    )
+
+    conversation_id = Column(
+        Integer, ForeignKey('personal_agent_conversations.id'), nullable=True,
+        index=True, comment='所属会话；空表示未归线程',
+    )
+    user_id = Column(
+        Integer, ForeignKey('users.id'), nullable=False, index=True,
+        comment='归属用户',
+    )
+    agent_id = Column(
+        Integer, ForeignKey('agents.id'), nullable=False, index=True,
+        comment='说话的个人代理（用户消息时也记，便于审计）',
+    )
+    role = Column(
+        String(20), nullable=False,
+        comment='user / assistant / system / tool',
+    )
+    content = Column(Text, nullable=False, default='', comment='正文')
+    status = Column(
+        String(20), default='done', nullable=False,
+        comment='pending / done / failed / cancelled',
+    )
+    tool_calls = Column(JSON, nullable=True, comment='助手工具调用轨迹')
+    tokens_in = Column(Integer, nullable=True, comment='输入 token')
+    tokens_out = Column(Integer, nullable=True, comment='输出 token')
+    model = Column(String(128), nullable=True, comment='产出该消息的模型')
+    payload = Column(JSON, nullable=True, comment='附加元数据（错误原因等）')
+
+    conversation = relationship('PersonalAgentConversation', foreign_keys=[conversation_id])
+    agent = relationship('Agent', foreign_keys=[agent_id])
+
+    def to_dict(self):
+        data = super().to_dict()
+        data['tool_calls'] = list(self.tool_calls or [])
+        return data

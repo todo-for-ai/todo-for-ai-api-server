@@ -299,7 +299,8 @@ class LLMService:
                 f"Invalid JSON response: {str(e)}",
                 raw_response=response.text[:500])
 
-        content = result.get('choices', [{}])[0].get('message', {}).get('content', '')
+        message = result.get('choices', [{}])[0].get('message', {}) or {}
+        content = message.get('content', '')
 
         # 更新上下文
         usage = result.get('usage', {})
@@ -315,20 +316,29 @@ class LLMService:
 
         self.audit_logger.log(context)
 
-        return {
+        out = {
             'success': True,
             'data': content,
             'usage': usage,
             'model': result.get('model'),
             'context': context.to_dict()
         }
+        # 工具调用（OpenAI 形状）：个人助理的工具循环需要原样拿到，
+        # 否则模型每一轮都看不到自己上次请求的工具与结果。
+        if message.get('tool_calls'):
+            out['tool_calls'] = message['tool_calls']
+        if message.get('reasoning_content'):
+            out['reasoning_content'] = message['reasoning_content']
+        return out
 
     def _execute_chat(self, context: AIRequestContext, feature: str,
                       messages: List[Dict[str, str]], config: Dict[str, Any],
                       start_time: float, request_id: str, use_cache: bool,
                       cache_params: Optional[Dict[str, Any]],
                       temperature: Optional[float], max_tokens: Optional[int],
-                      response_format: Optional[str]) -> Dict[str, Any]:
+                      response_format: Optional[str],
+                      tools: Optional[List[Dict[str, Any]]] = None,
+                      tool_choice: Optional[str] = None) -> Dict[str, Any]:
         """发送请求并处理响应（异常向上传播给 call() 的分类处理）。"""
         api_base = config.get('api_base', 'https://api.openai.com/v1').rstrip('/')
         api_key = config.get('api_key', '')
@@ -352,6 +362,10 @@ class LLMService:
 
         if response_format == 'json':
             payload['response_format'] = {'type': 'json_object'}
+        # 工具调用：仅本次调用带工具时才加字段（不影响既有调用形状）
+        if tools:
+            payload['tools'] = tools
+            payload['tool_choice'] = tool_choice or 'auto'
 
         # 发送请求
         api_url = f'{api_base}/chat/completions'
@@ -388,7 +402,9 @@ class LLMService:
              cache_params: Optional[Dict[str, Any]] = None,
              temperature: Optional[float] = None,
              max_tokens: Optional[int] = None,
-             response_format: Optional[str] = None) -> Dict[str, Any]:
+             response_format: Optional[str] = None,
+             tools: Optional[List[Dict[str, Any]]] = None,
+             tool_choice: Optional[str] = None) -> Dict[str, Any]:
         """
         调用 LLM
 
@@ -445,7 +461,8 @@ class LLMService:
                 context, feature, messages, config, start_time, request_id,
                 use_cache=use_cache, cache_params=cache_params,
                 temperature=temperature, max_tokens=max_tokens,
-                response_format=response_format)
+                response_format=response_format,
+                tools=tools, tool_choice=tool_choice)
 
         except requests.exceptions.ConnectTimeout:
             err_config = get_ai_config()

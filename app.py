@@ -205,6 +205,7 @@ def register_blueprints(app):
     from api.agent_runtime_auth import agent_runtime_auth_bp
     from api.agent_runtime_pull import agent_runtime_pull_bp
     from api.agent_personal_runtime import agent_personal_runtime_bp
+    from api.agent_personal_chat import agent_personal_chat_bp
     from api.agent_runtime_commit import agent_runtime_commit_bp
     from api.agent_runtime_grants import agent_runtime_grants_bp
     from api.agent_runtime_interactions import agent_runtime_interactions_bp
@@ -281,6 +282,7 @@ def register_blueprints(app):
     app.register_blueprint(agent_runtime_auth_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(agent_runtime_pull_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(agent_personal_runtime_bp, url_prefix='/todo-for-ai/api/v1')
+    app.register_blueprint(agent_personal_chat_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(agent_runtime_commit_bp, url_prefix='/todo-for-ai/api/v1')
     # Agent 游标拉取任务聊天：daemon 侧路径为 /agent/tasks/<id>/chat，
     # 而路由定义在 tasks_bp 的 /agent/<id>/chat（前缀 tasks 后是 /tasks/agent/<id>/chat）。
@@ -453,6 +455,15 @@ def _start_background_schedulers(flask_app):
             print('⏰ Agent 定时触发调度器已启动（cron 触发/定时建任务）')
     except Exception as _e:
         print(f'⚠️ Agent 定时触发调度器启动失败: {_e}')
+
+    # Personal Agent 主动推送（收件箱摘要 → 助手消息），默认关闭
+    # 开启方式：PERSONAL_AGENT_DIGEST_INTERVAL=<秒>（单进程部署生效）
+    try:
+        from api.personal_agent_digest import start as start_pa_digest
+        if start_pa_digest(flask_app):
+            print('📬 个人代理主动推送已启动（收件箱摘要）')
+    except Exception as _e:
+        print(f'⚠️ 个人代理主动推送启动失败: {_e}')
 
 
 if 'app' in globals():
