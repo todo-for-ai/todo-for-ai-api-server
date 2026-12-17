@@ -267,7 +267,10 @@ def register_blueprints(app):
     app.register_blueprint(system_settings_bp, url_prefix='/todo-for-ai/api/v1/system-settings')
     app.register_blueprint(api_tokens_bp, url_prefix='/todo-for-ai/api/v1/api-tokens')
     app.register_blueprint(custom_prompts_bp, url_prefix='/todo-for-ai/api/v1/custom-prompts')
+    # Personal Agent（个人代理）的用户视角端点在 agents_bp 的 /personal 下；
+    # 实现位于独立包 personal-agent，本仓库只做宿主适配。
     app.register_blueprint(agents_bp, url_prefix='/todo-for-ai/api/v1/agents')
+
     app.register_blueprint(sse_bp, url_prefix='/todo-for-ai/api/v1/sse')
     app.register_blueprint(organizations_bp, url_prefix='/todo-for-ai/api/v1/organizations')
     app.register_blueprint(task_labels_bp, url_prefix='/todo-for-ai/api/v1/task-labels')

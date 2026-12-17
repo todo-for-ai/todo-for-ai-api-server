@@ -160,23 +160,13 @@ def _build_agent_profile(agent):
 
 
 def _build_personal_agent_ref(agent):
-    """若该 Agent 绑定了 Personal Agent profile，返回运行时需要的身份信息。"""
-    profile = PersonalAgentProfile.query.filter_by(agent_id=agent.id).first()
-    if profile is None:
-        return None
-    return {
-        'profile_id': profile.id,
-        'user_id': profile.user_id,
-        'workspace_id': profile.workspace_id,
-        'display_name': profile.display_name,
-        'persona': profile.persona or '',
-        'language': profile.language,
-        'timezone': profile.timezone,
-        'auto_accept_delegations': bool(profile.auto_accept_delegations),
-        'inbox_enabled': bool(profile.is_enabled),
-        'inbox_path': '/agent/personal/inbox',
-        'context_path': '/agent/personal/context',
-    }
+    """若该 Agent 绑定了 Personal Agent profile，返回运行时需要的身份信息。
+
+    实现细节在独立包 ``personal-agent`` 里；这里只做一层转发，保证
+    pull 报文的形状由宿主控制，且普通 Agent 恒为 None（运行时短路）。
+    """
+    from api.personal_agent_host import build_personal_agent_ref
+    return build_personal_agent_ref(agent)
 
 
 def _resolve_accessible_project_ids(agent):

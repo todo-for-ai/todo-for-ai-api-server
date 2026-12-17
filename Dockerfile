@@ -24,7 +24,7 @@ RUN apt-get update && apt-get install -y \
 # 复制依赖文件
 COPY requirements.txt .
 
-# 安装 Python 依赖
+# 安装 Python 依赖（含独立包 personal-agent；本地可用 .dockerignore 外置源码）
 RUN pip install --no-cache-dir -r requirements.txt
 
 # 复制应用代码
