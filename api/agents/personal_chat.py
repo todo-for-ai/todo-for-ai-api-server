@@ -212,8 +212,23 @@ def send_personal_chat_stream():
         return _error(e)
 
     def _generate():
+        # 记账触发点：最终 message 帧里带 tokens（多轮循环已在上游合计）。
+        # 直接在产出该帧之前同步写一行 ai_request_logs —— 不依赖生成器尾部
+        # （客户端读到 done 会立刻断开，尾部代码不可靠）。
         try:
             for name, data in svc.stream(user, turn, with_tools=with_tools):
+                if name == 'message' and isinstance(data, dict):
+                    tokens_in = int(data.get('tokens_in') or 0)
+                    tokens_out = int(data.get('tokens_out') or 0)
+                    if tokens_in or tokens_out:
+                        try:
+                            chat_host.record_stream_usage(user, {
+                                'prompt_tokens': tokens_in,
+                                'completion_tokens': tokens_out,
+                                'total_tokens': tokens_in + tokens_out,
+                            })
+                        except Exception:  # noqa: BLE001 — 记账失败不影响响应
+                            pass
                 yield _sse(name, data)
         except PersonalAgentError as e:
             yield _sse('error', {'message': str(e), 'code': e.code.value})

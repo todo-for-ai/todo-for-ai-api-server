@@ -424,33 +424,126 @@ def test_tool_get_task_reads_back_after_update(client, db_session, monkeypatch):
 
 
 def test_stream_records_usage_in_ai_request_log(client, db_session, monkeypatch):
-    """流式调用也要记账：预算读 ai_request_logs，不记账等于白嫖。"""
-    from personal_agent.contracts_chat import LLMResult
+    """流式调用也要记账：预算读 ai_request_logs，不记账等于白嫖。
+
+    直接驱动端口（同线程），避免 ``:memory:`` SQLite 下后台线程写库、主线程
+    看不到导致假阴性；HTTP 路径只验证响应形状。
+    """
+    from personal_agent.contracts_chat import LLMRequest, LLMResult
     from api import personal_agent_chat_host as host
     from models import AIRequestLog
 
-    class StreamPort:
-        def stream(self, request):
+    class Frames:
+        def __call__(self, spec):
             yield ('text_delta', 'ok')
             yield ('usage', {'prompt_tokens': 40, 'completion_tokens': 10,
                              'total_tokens': 50})
 
-    # 只替换「帧来源」，保留 PlatformLLMPort.stream 外层的记账逻辑
-    monkeypatch.setattr(host.PlatformLLMPort, '_stream_frames',
-                        lambda _self, spec: StreamPort().stream(None))
-    monkeypatch.setattr(host.PlatformLLMPort, 'complete',
-                        lambda _self, request: LLMResult(text='(x)'))
-    # 流式走的是「真 HTTP 端点」，需要一份可用的模型配置（测试用假地址）
+    monkeypatch.setattr(host.PlatformLLMPort, '_stream_frames', Frames())
     monkeypatch.setenv('PERSONAL_AGENT_LLM_BASE_URL', 'http://llm.invalid/v1')
-    monkeypatch.setenv('PERSONAL_AGENT_LLM_API_KEY', 'test-key')
-    monkeypatch.setenv('PERSONAL_AGENT_LLM_MODEL', 'test-model')
+    monkeypatch.setenv('PERSONAL_AGENT_LLM_API_KEY', 'k')
+    monkeypatch.setenv('PERSONAL_AGENT_LLM_MODEL', 'm')
     user, _, _ = _make_model_ready(db_session)
-    _provision(client, user)
-    resp = client.post(f"{BASE_URL}/agents/personal/chat/stream",
-                       json={"text": "聊一句"}, headers=_headers(user))
-    assert resp.status_code == 200
-    # 计量是同步落库的（不依赖审计缓冲的定时 flush）
+
+    port = host.PlatformLLMPort(user.id)
+    events = list(port.stream(LLMRequest(
+        messages=[{'role': 'user', 'content': 'hi'}], system='s')))
+    assert any(e[0] == 'usage' for e in events)
     rows = AIRequestLog.query.filter_by(user_id=user.id,
                                         feature='personal_agent_chat').all()
     assert rows, 'stream usage not recorded'
     assert sum(r.total_tokens for r in rows) >= 50
+
+
+# ── 提醒 ────────────────────────────────────────────────────────
+
+def test_set_and_fire_reminder(client, db_session):
+    """设提醒 → 到点由调度器推成助手消息 + 站内通知。"""
+    from datetime import datetime, timedelta
+    from models import PersonalAgentReminder, UserNotification
+    from api.personal_agent_digest import fire_due_reminders
+    from api import personal_agent_chat_host as host
+
+    user, org, project = user_org_project(db_session)
+    _provision(client, user)
+    _, profile = host.service_for(user)._profile()
+    conv = client.post(f"{BASE_URL}/agents/personal/conversations",
+                       json={"title": "提醒测试"}, headers=_headers(user)).get_json()["data"]
+    tools = host.PlatformToolHost(user, profile, conversation_id=conv["id"])
+    out = tools.run("set_reminder", {
+        "content": "回评审意见",
+        "fire_at": (datetime.now() + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M"),
+    })
+    assert "已设置提醒" in out
+    reminder = PersonalAgentReminder.query.filter_by(user_id=user.id).one()
+
+    # 人为把它推到到期时间之前再触发
+    reminder.fire_at = datetime.utcnow() - timedelta(seconds=1)
+    db_session.commit()
+    fired = fire_due_reminders()
+    assert fired >= 1
+    db_session.refresh(reminder)
+    assert reminder.status == 'fired'
+    assert UserNotification.query.filter_by(user_id=user.id,
+                                            event_type='personal_agent_reminder').count() == 1
+    msgs = client.get(f"{BASE_URL}/agents/personal/conversations/{conv['id']}/messages",
+                      headers=_headers(user)).get_json()["data"]["items"]
+    assert any("回评审意见" in m["content"] for m in msgs)
+
+
+def test_past_reminder_is_rejected(client, db_session):
+    from datetime import datetime, timedelta
+    from api import personal_agent_chat_host as host
+    user, org, project = user_org_project(db_session)
+    _provision(client, user)
+    _, profile = host.service_for(user)._profile()
+    tools = host.PlatformToolHost(user, profile)
+    with pytest.raises(Exception) as exc:
+        tools.run("set_reminder", {
+            "content": "过期的提醒",
+            "fire_at": (datetime.now() - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M"),
+        })
+    assert '已过去' in str(exc.value) or '过去' in str(exc.value)
+
+
+def test_daily_reminder_reschedules(client, db_session):
+    from datetime import datetime, timedelta
+    from models import PersonalAgentReminder
+    from api.personal_agent_digest import fire_due_reminders
+    from api import personal_agent_chat_host as host
+    user, org, project = user_org_project(db_session)
+    _provision(client, user)
+    _, profile = host.service_for(user)._profile()
+    conv = client.post(f"{BASE_URL}/agents/personal/conversations",
+                       json={"title": "每日站会"}, headers=_headers(user)).get_json()["data"]
+    tools = host.PlatformToolHost(user, profile, conversation_id=conv["id"])
+    tools.run("set_reminder", {
+        "content": "参加站会",
+        "fire_at": (datetime.now() + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M"),
+        "repeat": "daily",
+    })
+    reminder = PersonalAgentReminder.query.filter_by(user_id=user.id).one()
+    reminder.fire_at = datetime.utcnow() - timedelta(seconds=1)
+    db_session.commit()
+    fire_due_reminders()
+    db_session.refresh(reminder)
+    assert reminder.status == 'pending'          # 日复：顺延而不是结束
+    assert reminder.fire_at > datetime.utcnow()
+
+
+def test_cancel_reminder(client, db_session):
+    from datetime import datetime, timedelta
+    from models import PersonalAgentReminder
+    from api import personal_agent_chat_host as host
+    user, org, project = user_org_project(db_session)
+    _provision(client, user)
+    _, profile = host.service_for(user)._profile()
+    tools = host.PlatformToolHost(user, profile)
+    tools.run("set_reminder", {
+        "content": "要取消的",
+        "fire_at": (datetime.now() + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M"),
+    })
+    reminder = PersonalAgentReminder.query.filter_by(user_id=user.id).one()
+    out = tools.run("cancel_reminder", {"reminder_id": reminder.id})
+    assert '已取消' in out
+    assert reminder.status == 'cancelled'

@@ -37,11 +37,107 @@ def _enabled() -> bool:
     return interval > 0
 
 
+def fire_due_reminders(now=None, *, limit: int = 100) -> int:
+    """推送到点的提醒：写一场「助手消息」+ 一条站内通知。返回推送条数。
+
+    与 digest 的区别：digest 看收件箱决定推不推；提醒是用户点名要的，
+    到点就必须出现。``daily`` 重复的提醒推完顺延 24 小时。
+    """
+    from datetime import datetime as _dt, timedelta as _td
+    from models import (
+        db, PersonalAgentProfile, PersonalAgentReminder, User,
+        UserNotification,
+    )
+    from api import personal_agent_chat_host as chat_host
+    from personal_agent.platform import chat_service as chat
+
+    now = now or _dt.utcnow()
+    due = (PersonalAgentReminder.query
+           .filter(PersonalAgentReminder.status == 'pending',
+                   PersonalAgentReminder.fire_at <= now)
+           .order_by(PersonalAgentReminder.fire_at.asc())
+           .limit(max(1, int(limit))).all())
+    fired = 0
+    for reminder in due:
+        try:
+            owner = db.session.get(User, reminder.user_id)
+            profile = PersonalAgentProfile.query.filter_by(
+                user_id=reminder.user_id).first()
+            if owner is None or profile is None:
+                reminder.status = 'cancelled'
+                db.session.commit()
+                continue
+            conv_row = None
+            if reminder.conversation_id:
+                conv_row = chat.get_conversation(reminder.conversation_id)
+            if conv_row is None:
+                # 没有指定会话时落到一条固定的「提醒」线程（存在就复用）
+                from models import PersonalAgentConversation
+                conv_row = (PersonalAgentConversation.query
+                            .filter(PersonalAgentConversation.user_id == reminder.user_id,
+                                    PersonalAgentConversation.kind == 'digest')
+                            .order_by(PersonalAgentConversation.id.asc()).first())
+            if conv_row is None:
+                chat.create_conversation(profile, title='提醒', kind='digest')
+                from models import PersonalAgentConversation
+                conv_row = (PersonalAgentConversation.query
+                            .filter(PersonalAgentConversation.user_id == reminder.user_id,
+                                    PersonalAgentConversation.kind == 'digest')
+                            .order_by(PersonalAgentConversation.id.asc()).first())
+            body = f'⏰ 提醒：{reminder.content}'
+            chat._append_message(profile, conv_row, role='assistant',
+                                 content=body, status='done',
+                                 metadata={'reminder_id': reminder.id,
+                                           'reminder_fired': True})
+            reminder.status = 'fired'
+            reminder.fired_at = now
+            if reminder.repeat == 'daily':
+                reminder.fire_at = reminder.fire_at + _td(days=1)
+                reminder.status = 'pending'
+            db.session.add(UserNotification(
+                user_id=reminder.user_id,
+                event_id=f'pa-reminder-{reminder.id}-{int(now.timestamp())}',
+                event_type='personal_agent_reminder',
+                category='agent',
+                title='个人助理提醒',
+                body=reminder.content,
+                level='info',
+                resource_type='personal_agent',
+                resource_id=reminder.id,
+                dedup_key=f'pa-reminder-{reminder.id}-{int(now.timestamp())}',
+                extra_payload={'reminder_id': reminder.id},
+            ))
+            db.session.commit()
+            fired += 1
+            try:
+                chat_host._notify_sse(owner, _ReminderReply(conv_row, body))
+            except Exception:  # noqa: BLE001 — SSE 失败不影响落库
+                pass
+        except Exception:  # noqa: BLE001 — 单条失败不影响其他
+            db.session.rollback()
+            log.warning('personal_agent.reminder.fire_failed', exc_info=True)
+    return fired
+
+
+class _ReminderReply:
+    """给 ``_notify_sse`` 用的最小形状（它只读 conversation.id 与消息字段）。"""
+
+    def __init__(self, conversation_row, content):
+        from types import SimpleNamespace
+        self.conversation = SimpleNamespace(id=conversation_row.id)
+        self.assistant_message = SimpleNamespace(
+            id=0, role='assistant', status='done', content=content)
+
+
 def run_once(limit: int = 50) -> int:
-    """跑一轮推送，返回实际推送人数。可在测试里直接调用（无需线程）。"""
+    """跑一轮推送：先发到点提醒，再跑收件箱 digest。可在测试里直接调用。"""
     from models import db, PersonalAgentProfile, User
     from api import personal_agent_chat_host as chat_host
 
+    try:
+        fire_due_reminders()
+    except Exception:  # noqa: BLE001 — 提醒失败不影响 digest
+        log.warning('personal_agent.reminder.batch_failed', exc_info=True)
     pushed = 0
     profiles = (PersonalAgentProfile.query
                 .filter(PersonalAgentProfile.is_enabled.is_(True))

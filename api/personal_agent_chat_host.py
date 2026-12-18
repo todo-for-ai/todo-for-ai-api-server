@@ -57,6 +57,8 @@ class PlatformLLMPort(LLMPort):
 
     def __init__(self, user_id: int = 0, *, service=None, feature: str = 'personal_agent_chat'):
         self.user_id = int(user_id or 0)
+        # 最近一次流式调用累计的用量（路由层据此同步记账）
+        self.last_usage: Dict[str, Any] = {}
         self.service = service or ConfigAwareLLMService()
         self.feature = feature
 
@@ -218,17 +220,27 @@ class PlatformLLMPort(LLMPort):
         # （预算读的就是这张表；不记账等于流式白嫖）。
         started = time.time()
         collected_usage: Dict[str, Any] = {}
+        error_text: Optional[str] = None
         try:
             yield ('meta', {'model': spec['model']})
             for event in self._stream_frames(spec):
                 if event[0] == 'usage':
-                    collected_usage = event[1] or {}
+                    usage = event[1] or {}
+                    for k in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
+                        collected_usage[k] = collected_usage.get(k, 0) + int(usage.get(k) or 0)
+                # usage 继续透传：包内工具循环要用它填消息的 token 字段
                 yield event
         except BaseException as exc:  # noqa: BLE001 — 中断也要记账
-            self._record_usage(context_usage=collected_usage, started=started,
-                               error=str(exc) or type(exc).__name__)
+            error_text = str(exc) or type(exc).__name__
+            # 记账放 finally（见下）；这里只补错误信息
             raise
-        self._record_usage(context_usage=collected_usage, started=started)
+        finally:
+            self.last_usage = dict(collected_usage)
+            # 在这里（生成器收尾）记账：同线程、同 session，最可靠。
+            # 客户端提前断开时 finally 仍会执行（生成器被 GC 时触发 close）。
+            if collected_usage or error_text:
+                self._record_usage(context_usage=collected_usage,
+                                   started=started, error=error_text)
 
     def _record_usage(self, *, context_usage: Dict[str, Any], started: float,
                       error: Optional[str] = None) -> None:
@@ -264,7 +276,7 @@ class PlatformLLMPort(LLMPort):
                 _db.session.rollback()
             except Exception:  # noqa: BLE001
                 pass
-            log.warning('personal_agent.stream.usage_record_failed', exc_info=True)
+            logging.getLogger(__name__).warning("stream usage record failed", exc_info=True)
 
     @staticmethod
     def _tool_aware_messages(messages) -> List[Dict[str, Any]]:
@@ -370,6 +382,37 @@ _TASK_TOOLS: tuple = (
         },
     ),
     LLMToolSpec(
+        name='set_reminder',
+        description='设置一条到点提醒（例如「今天 15:00 提醒我回评审意见」）。'
+                    '时间用服务器的本地时间；「下午三点」这类相对说法先用 current_time 算好。',
+        parameters={
+            'type': 'object',
+            'properties': {
+                'content': {'type': 'string', 'description': '提醒内容'},
+                'fire_at': {'type': 'string',
+                            'description': '触发时间，ISO 本地时间，如 2026-12-18 15:00'},
+                'repeat': {'type': 'string', 'enum': ['none', 'daily'],
+                           'description': '重复规则，默认 none'},
+                'task_id': {'type': 'integer', 'description': '可选：关联任务'},
+            },
+            'required': ['content', 'fire_at'],
+        },
+    ),
+    LLMToolSpec(
+        name='list_reminders',
+        description='列出你尚未触发的提醒。',
+        parameters={'type': 'object', 'properties': {}},
+    ),
+    LLMToolSpec(
+        name='cancel_reminder',
+        description='取消一条提醒。',
+        parameters={
+            'type': 'object',
+            'properties': {'reminder_id': {'type': 'integer'}},
+            'required': ['reminder_id'],
+        },
+    ),
+    LLMToolSpec(
         name='get_task',
         description='读取你名下某条任务详情（正文、状态、优先级、截止）。动手改完后用它回读核实。',
         parameters={
@@ -396,9 +439,11 @@ _TASK_TOOLS: tuple = (
 class PlatformToolHost(ToolHost):
     """在默认工具（收件箱/记忆）之上，追加平台动作。"""
 
-    def __init__(self, user, profile):
+    def __init__(self, user, profile, *, conversation_id=None):
         self.user = user
         self.profile = profile
+        # 当前会话：提醒等动作要落回用户正在说话的那条线程
+        self.conversation_id = conversation_id
         self._base = chat.HostToolHost(profile, user,
                                        extra_tools=_TASK_TOOLS,
                                        extra_runners={
@@ -407,6 +452,9 @@ class PlatformToolHost(ToolHost):
                                            'current_time': self._current_time,
                                            'update_task': self._update_task,
                                            'get_task': self._get_task,
+                                           'set_reminder': self._set_reminder,
+                                           'list_reminders': self._list_reminders,
+                                           'cancel_reminder': self._cancel_reminder,
                                        })
 
     def specs(self):
@@ -485,6 +533,77 @@ class PlatformToolHost(ToolHost):
             lines.append(f'- #{t.id} {t.title}（{_enum(t.status)}，{_enum(t.priority)}{due}）')
         return '\n'.join(lines)
 
+
+    # ── 提醒 ─────────────────────────────────────────────
+    def _set_reminder(self, arguments: Dict[str, Any]) -> str:
+        from models import PersonalAgentReminder
+        content = (arguments.get('content') or '').strip()
+        if not content:
+            raise PersonalAgentError('content is required')
+        raw = (arguments.get('fire_at') or '').strip()
+        if not raw:
+            raise PersonalAgentError('fire_at is required')
+        try:
+            fire_at = datetime.fromisoformat(raw.replace('Z', ''))
+        except ValueError:
+            raise PersonalAgentError(f'时间格式不对：{raw}（用 2026-12-18 15:00）')
+        now = datetime.now()
+        if fire_at < now:
+            raise PersonalAgentError(
+                f'提醒时间已过去：{raw}。既然已经过了，请直接说明要做什么，或用「明天/稍后」重新定。')
+        repeat = (arguments.get('repeat') or 'none').strip().lower()
+        if repeat not in ('none', 'daily'):
+            repeat = 'none'
+        task_id = arguments.get('task_id')
+        Task = _models.Task
+        if task_id is not None:
+            task = db.session.get(Task, int(task_id))
+            if task is None or int(task.owner_id or 0) != int(self.user.id):
+                raise PersonalAgentError(f'任务 #{task_id} 不存在或不属于你',
+                                         ErrorCode.NOT_FOUND)
+        row = PersonalAgentReminder(
+            user_id=int(self.user.id),
+            agent_id=int(self.profile.agent_id),
+            conversation_id=getattr(self, 'conversation_id', None),
+            task_id=int(task_id) if task_id is not None else None,
+            content=content,
+            fire_at=fire_at,
+            status='pending',
+            repeat=repeat,
+            payload={},
+            created_by=f'user:{self.user.id}',
+        )
+        db.session.add(row)
+        db.session.commit()
+        return (f'已设置提醒 #{row.id}：{fire_at.strftime("%Y-%m-%d %H:%M")} — {content}'
+                + ('（每天重复）' if repeat == 'daily' else ''))
+
+    def _list_reminders(self, arguments: Dict[str, Any]) -> str:
+        from models import PersonalAgentReminder
+        rows = (PersonalAgentReminder.query
+                .filter(PersonalAgentReminder.user_id == int(self.user.id),
+                        PersonalAgentReminder.status == 'pending')
+                .order_by(PersonalAgentReminder.fire_at.asc()).limit(20).all())
+        if not rows:
+            return '（没有待触发的提醒）'
+        return '\n'.join(
+            f'- #{r.id} {r.fire_at.strftime("%Y-%m-%d %H:%M")} — {r.content}'
+            for r in rows)
+
+    def _cancel_reminder(self, arguments: Dict[str, Any]) -> str:
+        from models import PersonalAgentReminder
+        rid = arguments.get('reminder_id')
+        if rid is None:
+            raise PersonalAgentError('reminder_id is required')
+        row = db.session.get(PersonalAgentReminder, int(rid))
+        if row is None or int(row.user_id) != int(self.user.id):
+            raise PersonalAgentError(f'提醒 #{rid} 不存在或不属于你',
+                                     ErrorCode.NOT_FOUND)
+        if row.status != 'pending':
+            return f'提醒 #{rid} 已经是 {row.status} 状态'
+        row.status = 'cancelled'
+        db.session.commit()
+        return f'已取消提醒 #{rid}'
 
     def _get_task(self, arguments: Dict[str, Any]) -> str:
         Task = _models.Task
@@ -633,11 +752,19 @@ class _ChatAdapter:
                                   after_id=after_id, limit=limit)
 
     # 发言 ---------------------------------------------------------
+    def _tool_host(self, owner, profile, turn, with_tools):
+        if not with_tools:
+            return chat.HostToolHost(profile, owner, extra_tools=())
+        conv = None
+        if turn.conversation_id is not None:
+            conv = chat.get_conversation(turn.conversation_id)
+        return PlatformToolHost(owner, profile,
+                                conversation_id=getattr(conv, 'id', None))
+
     def send(self, user, turn, *, with_tools: bool = True):
         owner, profile = self._profile()
         llm = PlatformLLMPort(owner.id)
-        host = PlatformToolHost(owner, profile) if with_tools else chat.HostToolHost(
-            profile, owner, extra_tools=())
+        host = self._tool_host(owner, profile, turn, with_tools)
         reply = chat.send(profile, owner, turn, llm=llm, tool_host=host)
         _notify_sse(owner, reply)
         return reply
@@ -645,16 +772,31 @@ class _ChatAdapter:
     def stream(self, user, turn, *, with_tools: bool = True):
         """流式发言：产出 ``(event_name, payload)``（合同见 ``stream_reply``）。"""
         owner, profile = self._profile()
+        self._user = owner
         llm = PlatformLLMPort(owner.id)
-        host = PlatformToolHost(owner, profile) if with_tools else chat.HostToolHost(
-            profile, owner, extra_tools=())
+        self._llm = llm
+        host = self._tool_host(owner, profile, turn, with_tools)
+        usage_acc: Dict[str, int] = {}
         for name, payload in chat.stream_reply(profile, owner, turn, llm=llm,
                                                tool_host=host):
+            if name == 'usage' and isinstance(payload, dict):
+                for k in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
+                    if payload.get(k):
+                        usage_acc[k] = usage_acc.get(k, 0) + int(payload[k])
             yield name, payload
+        self._last_usage = usage_acc
 
     def run_digest(self, user, *, force: bool = False):
         owner, profile = self._profile()
         return chat.run_digest(profile, owner, PlatformLLMPort(owner.id), force=force)
+
+
+def record_stream_usage(user, usage) -> None:
+    """路由层用：把一次流式调用的累计用量写进 ai_request_logs（同步）。"""
+    if not usage:
+        return
+    port = PlatformLLMPort(int(getattr(user, 'id', 0) or 0))
+    port._record_usage(context_usage=usage, started=time.time())
 
 
 def _notify_sse(owner, reply) -> None:

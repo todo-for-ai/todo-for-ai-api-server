@@ -35,6 +35,68 @@ def _table_exists(connection, table_name):
 def upgrade(connection):
     dialect = connection.dialect.name
 
+    if not _table_exists(connection, "personal_agent_reminders"):
+        print("➕ 创建表 personal_agent_reminders ...")
+        if dialect == "mysql":
+            connection.execute(db.text("""
+                CREATE TABLE personal_agent_reminders (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    user_id INT NOT NULL,
+                    agent_id INT NOT NULL,
+                    conversation_id INT NULL,
+                    task_id BIGINT NULL,
+                    content TEXT NOT NULL,
+                    fire_at DATETIME NOT NULL,
+                    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+                    fired_at DATETIME NULL,
+                    `repeat` VARCHAR(20) NOT NULL DEFAULT 'none',
+                    payload JSON NULL,
+                    created_by VARCHAR(100) NULL,
+                    created_at DATETIME NOT NULL,
+                    updated_at DATETIME NOT NULL,
+                    KEY ix_personal_agent_reminders_user (user_id),
+                    KEY ix_personal_agent_reminders_fire (fire_at),
+                    KEY ix_personal_agent_reminders_status (status),
+                    KEY ix_personal_agent_reminders_user_fire (user_id, fire_at),
+                    CONSTRAINT fk_par_user FOREIGN KEY (user_id) REFERENCES users(id),
+                    CONSTRAINT fk_par_agent FOREIGN KEY (agent_id) REFERENCES agents(id),
+                    CONSTRAINT fk_par_conv FOREIGN KEY (conversation_id)
+                        REFERENCES personal_agent_conversations(id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """))
+        else:
+            connection.execute(db.text("""
+                CREATE TABLE personal_agent_reminders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL REFERENCES users(id),
+                    agent_id INTEGER NOT NULL REFERENCES agents(id),
+                    conversation_id INTEGER REFERENCES personal_agent_conversations(id),
+                    task_id BIGINT REFERENCES tasks(id),
+                    content TEXT NOT NULL,
+                    fire_at DATETIME NOT NULL,
+                    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+                    fired_at DATETIME,
+                    "repeat" VARCHAR(20) NOT NULL DEFAULT 'none',
+                    payload JSON,
+                    created_by VARCHAR(100),
+                    created_at DATETIME NOT NULL,
+                    updated_at DATETIME NOT NULL
+                )
+            """))
+            for ddl in (
+                "CREATE INDEX ix_personal_agent_reminders_user "
+                "ON personal_agent_reminders (user_id)",
+                "CREATE INDEX ix_personal_agent_reminders_fire "
+                "ON personal_agent_reminders (fire_at)",
+                "CREATE INDEX ix_personal_agent_reminders_status "
+                "ON personal_agent_reminders (status)",
+                "CREATE INDEX ix_personal_agent_reminders_user_fire "
+                "ON personal_agent_reminders (user_id, fire_at)",
+            ):
+                connection.execute(db.text(ddl))
+    else:
+        print("⏭️  表 personal_agent_reminders 已存在，跳过")
+
     if not _table_exists(connection, "personal_agent_conversations"):
         print("➕ 创建表 personal_agent_conversations ...")
         if dialect == "mysql":
@@ -156,6 +218,7 @@ def upgrade(connection):
 
 
 def downgrade(connection):
+    connection.execute(db.text("DROP TABLE IF EXISTS personal_agent_reminders"))
     connection.execute(db.text("DROP TABLE IF EXISTS personal_agent_chat_messages"))
     connection.execute(db.text("DROP TABLE IF EXISTS personal_agent_conversations"))
     print("🗑️  已删除 personal_agent_chat_messages / personal_agent_conversations 表")

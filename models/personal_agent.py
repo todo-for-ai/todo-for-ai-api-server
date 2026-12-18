@@ -333,3 +333,53 @@ class PersonalAgentChatMessage(BaseModel):
         data = super().to_dict()
         data['tool_calls'] = list(self.tool_calls or [])
         return data
+
+
+class PersonalAgentReminder(BaseModel):
+    """个人代理的一次提醒（「三点提醒我回评审意见」）。
+
+    与 digest 的区别：digest 是按收件箱自动汇总，提醒是用户/助手**点名**要的；
+    到点后由 ``api/personal_agent_digest`` 的调度线程推送成一条助手消息，
+    并写入 ``user_notifications`` 让站内铃铛也亮。
+    """
+
+    __tablename__ = 'personal_agent_reminders'
+    __table_args__ = (
+        Index('ix_personal_agent_reminders_user_fire', 'user_id', 'fire_at'),
+        Index('ix_personal_agent_reminders_status', 'status'),
+    )
+
+    user_id = Column(
+        Integer, ForeignKey('users.id'), nullable=False, index=True,
+        comment='提醒归属用户',
+    )
+    agent_id = Column(
+        Integer, ForeignKey('agents.id'), nullable=False,
+        comment='说话的个人代理',
+    )
+    conversation_id = Column(
+        Integer, ForeignKey('personal_agent_conversations.id'), nullable=True,
+        comment='提醒落在哪条会话；空则新建一条',
+    )
+    task_id = Column(BigInteger, ForeignKey('tasks.id'), nullable=True,
+                    comment='可选：关联任务')
+    content = Column(Text, nullable=False, comment='提醒内容')
+    fire_at = Column(DateTime, nullable=False, index=True, comment='触发时间（UTC）')
+    status = Column(
+        String(20), default='pending', nullable=False,
+        comment='pending / fired / cancelled',
+    )
+    fired_at = Column(DateTime, nullable=True, comment='实际推送时间')
+    repeat = Column(String(20), default='none', nullable=False,
+                    comment='重复规则：none / daily（预留 weekly）')
+    payload = Column(JSON, nullable=True, comment='附加元数据')
+
+    conversation = relationship('PersonalAgentConversation',
+                                foreign_keys=[conversation_id])
+    task = relationship('Task', foreign_keys=[task_id])
+
+    def to_dict(self):
+        data = super().to_dict()
+        data['fire_at'] = self.fire_at.isoformat() + 'Z' if self.fire_at else None
+        data['fired_at'] = self.fired_at.isoformat() + 'Z' if self.fired_at else None
+        return data
