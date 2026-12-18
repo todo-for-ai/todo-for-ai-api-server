@@ -188,6 +188,20 @@ def send_personal_chat():
         return _error(e)
 
 
+def _release_request_session() -> None:
+    """归还当前请求线程的 DB 会话（流式端点专用）。
+
+    Flask-SQLAlchemy 的 scoped session 绑定在 app context 上；流式响应把
+    context 一直挂到响应结束，连接也就一直被占。流式端点只需要在**请求
+    处理阶段**查库，开始转发字节后不再碰 DB，所以这里主动 remove。
+    """
+    try:
+        from models import db as _db
+        _db.session.remove()
+    except Exception:  # noqa: BLE001 — 释放失败不应影响响应
+        pass
+
+
 def _sse(event: str, payload: dict) -> str:
     data = json.dumps(payload, ensure_ascii=False, default=str)
     return f'event: {event}\ndata: {data}\n\n'
@@ -211,10 +225,15 @@ def send_personal_chat_stream():
     except PersonalAgentError as e:
         return _error(e)
 
+    # 先在这里就归还（返回 Response 之前）：生成器是惰性的，放进 _generate
+    # 里要等第一次 next 才执行，那时后续并发请求可能已经抢不到连接。
+    _release_request_session()
+
     def _generate():
+        # 流期间本线程只做字节转发，不再碰 DB（模型调用在 nova 后台线程里）。
+
         # 记账触发点：最终 message 帧里带 tokens（多轮循环已在上游合计）。
-        # 直接在产出该帧之前同步写一行 ai_request_logs —— 不依赖生成器尾部
-        # （客户端读到 done 会立刻断开，尾部代码不可靠）。
+        # 记账只进内存审计缓冲（不在这里开连接，见 _record_usage 的说明）。
         try:
             for name, data in svc.stream(user, turn, with_tools=with_tools):
                 if name == 'message' and isinstance(data, dict):

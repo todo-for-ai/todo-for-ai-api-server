@@ -80,11 +80,16 @@ class Config:
     SQLALCHEMY_DATABASE_URI = os.environ.get('DATABASE_URL') or \
         'mysql+pymysql://root:password@localhost:3306/todo_for_ai'
     SQLALCHEMY_TRACK_MODIFICATIONS = False
+    # 连接池：pool_size 默认只有 5 且 max_overflow=0，意味着**任何并发超过 5**
+    # 的请求都会在 pool_timeout 后直接失败（不只是个人代理，全站接口都受影响；
+    # 流式接口因为「请求线程 + nova 后台线程」各占一条，更容易撞上）。
+    # 这里按 socketio threading 模式的实际并发上调，并允许溢出兜住峰值。
     SQLALCHEMY_ENGINE_OPTIONS = {
         'pool_pre_ping': True,
         'pool_recycle': 300,
-        'pool_timeout': 20,
-        'max_overflow': 0
+        'pool_timeout': 30,
+        'pool_size': int(os.environ.get('SQLALCHEMY_POOL_SIZE', '20')),
+        'max_overflow': int(os.environ.get('SQLALCHEMY_MAX_OVERFLOW', '20')),
     }
     
     # 文件上传配置

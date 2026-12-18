@@ -449,6 +449,9 @@ def test_stream_records_usage_in_ai_request_log(client, db_session, monkeypatch)
     events = list(port.stream(LLMRequest(
         messages=[{'role': 'user', 'content': 'hi'}], system='s')))
     assert any(e[0] == 'usage' for e in events)
+    # 记账走审计缓冲（内存），由定时线程批量落库；测试里手动 flush
+    from services.ai.llm_service import llm_service
+    llm_service.audit_logger.flush()
     rows = AIRequestLog.query.filter_by(user_id=user.id,
                                         feature='personal_agent_chat').all()
     assert rows, 'stream usage not recorded'
@@ -573,3 +576,54 @@ def test_reminder_lands_in_current_conversation(client, db_session):
 def host_chat_turn(**kw):
     from personal_agent.contracts_chat import ChatTurn
     return ChatTurn(**kw)
+
+
+def test_stream_does_not_open_extra_db_connection(client, db_session, monkeypatch):
+    """流式记账不能额外占用连接池：并发流会打满 QueuePool（实测踩过）。
+
+    断言：跑一次流式后，当前 session 之外新增的连接数为 0。
+    """
+    from personal_agent.contracts_chat import LLMRequest, LLMResult
+    from api import personal_agent_chat_host as host
+    from sqlalchemy import event
+    from models import db as _db
+
+    opened = []
+
+    def _on_checkout(dbapi_conn, record, proxy):
+        opened.append(1)
+
+    engine = _db.engine
+    event.listen(engine, 'checkout', _on_checkout)
+    try:
+        class Frames:
+            def __call__(self, spec):
+                yield ('text_delta', 'ok')
+                yield ('usage', {'prompt_tokens': 1, 'completion_tokens': 1})
+
+        monkeypatch.setattr(host.PlatformLLMPort, '_stream_frames', Frames())
+        monkeypatch.setenv('PERSONAL_AGENT_LLM_BASE_URL', 'http://llm.invalid/v1')
+        monkeypatch.setenv('PERSONAL_AGENT_LLM_API_KEY', 'k')
+        monkeypatch.setenv('PERSONAL_AGENT_LLM_MODEL', 'm')
+        user, _, _ = _make_model_ready(db_session)
+        _provision(client, user)
+        baseline = len(opened)
+        port = host.PlatformLLMPort(user.id)
+        list(port.stream(LLMRequest(messages=[{'role': 'user', 'content': 'hi'}])))
+        # 记账只进内存缓冲，不应引起新的连接获取
+        assert len(opened) == baseline, f'流式记账多占了 {len(opened) - baseline} 条连接'
+    finally:
+        event.remove(engine, 'checkout', _on_checkout)
+
+
+def test_connection_pool_config_supports_concurrent_streams():
+    """连接池配置必须能承载并发流（此前 size=5/overflow=0，3 条并发流就全站 500）。
+
+    断言配置声明而不是运行时的池类型：测试用 in-memory SQLite 走 StaticPool
+    （无上限），看不出问题；生产 MySQL 用的是 QueuePool。
+    """
+    from core.config import Config
+    opts = Config.SQLALCHEMY_ENGINE_OPTIONS
+    capacity = int(opts.get('pool_size', 5)) + int(opts.get('max_overflow', 0))
+    assert capacity >= 10, f'连接池容量配置只有 {capacity}，并发流会打满'
+    assert int(opts.get('pool_timeout', 20)) >= 20

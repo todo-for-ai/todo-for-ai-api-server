@@ -244,39 +244,41 @@ class PlatformLLMPort(LLMPort):
 
     def _record_usage(self, *, context_usage: Dict[str, Any], started: float,
                       error: Optional[str] = None) -> None:
-        """把一次流式调用的用量写进 ai_request_logs（预算读的就是这张表）。
+        """把一次流式调用的用量写进审计缓冲（由定时线程批量落库）。
 
-        直接同步写一行，而不是塞进 ``AIAuditLogger`` 的缓冲：缓冲由定时线程
-        批量落库，生成器结束与线程 flush 的先后不确定（测试里就撞上过
-        「记账了但查不到」）。同步写一次几十毫秒，可接受；失败只记日志。
+        **不在这里同步 commit**：流式跑在后台线程里，平台 SQLite/MySQL 的
+        连接池很小（QueuePool size 5）。流未结束时同线程再开一个连接去写，
+        并发几条流就会把池打满（实测报 QueuePool limit ... timed out），
+        连带普通请求一起失败。审计缓冲本就是为此设计的：内存里排队，
+        10 秒批量落库一次，预算读的是落库后的 ai_request_logs。
         """
         try:
             import uuid as _uuid
-            from models import AIRequestLog, db
+            from services.ai.errors import AIErrorCode, AIRequestContext
+            from services.ai.llm_service import llm_service
+
+            if not context_usage and not error:
+                return
             prompt_tokens = int((context_usage or {}).get('prompt_tokens') or 0)
             completion_tokens = int((context_usage or {}).get('completion_tokens') or 0)
-            total = int((context_usage or {}).get('total_tokens')
-                        or prompt_tokens + completion_tokens)
-            row = AIRequestLog(
+            ctx = AIRequestContext(
                 request_id=f'ai-{_uuid.uuid4().hex[:16]}-{int(started)}',
                 user_id=self.user_id or 0,
+                user_email='',
                 feature=self.feature,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=total,
-                latency_ms=(time.time() - started) * 1000,
-                error_code=0 if not error else 1,
-                error_message=(error or '')[:500] or None,
             )
-            db.session.add(row)
-            db.session.commit()
+            ctx.prompt_tokens = prompt_tokens
+            ctx.completion_tokens = completion_tokens
+            ctx.total_tokens = int((context_usage or {}).get('total_tokens')
+                                   or prompt_tokens + completion_tokens)
+            ctx.latency_ms = (time.time() - started) * 1000
+            if error:
+                ctx.error_code = AIErrorCode.NETWORK_ERROR
+                ctx.error_message = error[:500]
+            llm_service.audit_logger.log(ctx)
         except Exception:  # noqa: BLE001 — 记账失败不能影响用户对话
-            try:
-                from models import db as _db
-                _db.session.rollback()
-            except Exception:  # noqa: BLE001
-                pass
-            logging.getLogger(__name__).warning("stream usage record failed", exc_info=True)
+            logging.getLogger(__name__).warning(
+                "stream usage record failed", exc_info=True)
 
     @staticmethod
     def _tool_aware_messages(messages) -> List[Dict[str, Any]]:
