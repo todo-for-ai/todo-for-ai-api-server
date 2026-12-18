@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -37,6 +39,8 @@ from models import db
 from services.ai.llm_service import llm_service
 
 import models as _models
+
+log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -133,14 +137,58 @@ class PlatformLLMPort(LLMPort):
             'model': cfg.get('model'),
         }
 
+    def _stream_frames(self, spec: Dict[str, Any]):
+        """HTTP 层：把上游 SSE 帧解析成事件（纯 I/O，不含记账）。"""
+        import json as _json
+        import requests as _requests
+        headers = {'Authorization': f'Bearer {spec["api_key"]}',
+                   'Content-Type': 'application/json'}
+        with _requests.post(spec['url'], headers=headers, json=spec['payload'],
+                            stream=True, timeout=(30, 180)) as resp:
+            if resp.status_code != 200:
+                raise PersonalAgentError(
+                    f'模型返回 {resp.status_code}: {(resp.text or "")[:300]}',
+                    ErrorCode.UNAVAILABLE)
+            pending = b''
+            data_lines: List[str] = []
+            for chunk in resp.raw.stream(8192, decode_content=True):
+                if not chunk:
+                    continue
+                pending += chunk
+                while b'\n' in pending:
+                    raw_line, pending = pending.split(b'\n', 1)
+                    line = raw_line.decode('utf-8', errors='replace').rstrip('\r')
+                    if not line:
+                        if not data_lines:
+                            continue
+                        data = '\n'.join(data_lines)
+                        data_lines = []
+                        if data == '[DONE]':
+                            return
+                        try:
+                            parsed = _json.loads(data)
+                        except _json.JSONDecodeError:
+                            continue
+                        if parsed.get('usage'):
+                            yield ('usage', parsed['usage'])
+                        choice = (parsed.get('choices') or [{}])[0] or {}
+                        delta = choice.get('delta') or {}
+                        if delta.get('reasoning_content'):
+                            yield ('reasoning_delta', delta['reasoning_content'])
+                        if delta.get('content'):
+                            yield ('text_delta', delta['content'])
+                        for tc in delta.get('tool_calls') or ():
+                            yield ('tool_call_delta', tc)
+                        continue
+                    if line.startswith('data:'):
+                        data_lines.append(line[5:].lstrip(' '))
+
     def stream(self, request: LLMRequest):
         """增量产出事件（形状见契约 ``StreamingLLMPort``）。
 
         复用 ``llm_service`` 的限流/预算护栏：开工前先跑两道闸，超限直接抛
         ``UNAVAILABLE``——流式不能绕开预算。
         """
-        import json as _json
-        import requests as _requests
         # 1) 预算/限流（与 call() 同一套护栏）
         try:
             from models import User
@@ -166,57 +214,57 @@ class PlatformLLMPort(LLMPort):
                 details={'error_code': 'BUDGET_EXCEEDED'})
 
         spec = self._stream_request(request)
-        headers = {'Authorization': f'Bearer {spec["api_key"]}',
-                   'Content-Type': 'application/json'}
+        # 计量：流式结束后按 usage 落一条 ai_request_logs，与 call() 同口径
+        # （预算读的就是这张表；不记账等于流式白嫖）。
+        started = time.time()
+        collected_usage: Dict[str, Any] = {}
         try:
-            with _requests.post(spec['url'], headers=headers,
-                                json=spec['payload'], stream=True,
-                                timeout=(30, 180)) as resp:
-                if resp.status_code != 200:
-                    detail = (resp.text or '')[:300]
-                    raise PersonalAgentError(
-                        f'模型返回 {resp.status_code}: {detail}',
-                        ErrorCode.UNAVAILABLE)
-                yield ('meta', {'model': spec['model']})
-                # 按**字节流**解 SSE：requests 的 decode_unicode=True 会按行硬解
-                # UTF-8，上游把中文拆到相邻两行时会被解成乱码（å‘¨äº”）。
-                # 这里自己按 \n 切帧、按 data: 拼 payload，整帧完整后再解码。
-                pending = b''
-                data_lines: List[str] = []
-                it = resp.raw.stream(8192, decode_content=True)
-                for chunk in it:
-                    if not chunk:
-                        continue
-                    pending += chunk
-                    while b'\n' in pending:
-                        raw_line, pending = pending.split(b'\n', 1)
-                        line = raw_line.decode('utf-8', errors='replace').rstrip('\r')
-                        if not line:
-                            if not data_lines:
-                                continue
-                            data = '\n'.join(data_lines)
-                            data_lines = []
-                            if data == '[DONE]':
-                                return
-                            try:
-                                parsed = _json.loads(data)
-                            except _json.JSONDecodeError:
-                                continue
-                            if parsed.get('usage'):
-                                yield ('usage', parsed['usage'])
-                            choice = (parsed.get('choices') or [{}])[0] or {}
-                            delta = choice.get('delta') or {}
-                            if delta.get('reasoning_content'):
-                                yield ('reasoning_delta', delta['reasoning_content'])
-                            if delta.get('content'):
-                                yield ('text_delta', delta['content'])
-                            for tc in delta.get('tool_calls') or ():
-                                yield ('tool_call_delta', tc)
-                            continue
-                        if line.startswith('data:'):
-                            data_lines.append(line[5:].lstrip(' '))
-        except _requests.RequestException as exc:
-            raise PersonalAgentError(f'模型连接失败：{exc}', ErrorCode.UNAVAILABLE)
+            yield ('meta', {'model': spec['model']})
+            for event in self._stream_frames(spec):
+                if event[0] == 'usage':
+                    collected_usage = event[1] or {}
+                yield event
+        except BaseException as exc:  # noqa: BLE001 — 中断也要记账
+            self._record_usage(context_usage=collected_usage, started=started,
+                               error=str(exc) or type(exc).__name__)
+            raise
+        self._record_usage(context_usage=collected_usage, started=started)
+
+    def _record_usage(self, *, context_usage: Dict[str, Any], started: float,
+                      error: Optional[str] = None) -> None:
+        """把一次流式调用的用量写进 ai_request_logs（预算读的就是这张表）。
+
+        直接同步写一行，而不是塞进 ``AIAuditLogger`` 的缓冲：缓冲由定时线程
+        批量落库，生成器结束与线程 flush 的先后不确定（测试里就撞上过
+        「记账了但查不到」）。同步写一次几十毫秒，可接受；失败只记日志。
+        """
+        try:
+            import uuid as _uuid
+            from models import AIRequestLog, db
+            prompt_tokens = int((context_usage or {}).get('prompt_tokens') or 0)
+            completion_tokens = int((context_usage or {}).get('completion_tokens') or 0)
+            total = int((context_usage or {}).get('total_tokens')
+                        or prompt_tokens + completion_tokens)
+            row = AIRequestLog(
+                request_id=f'ai-{_uuid.uuid4().hex[:16]}-{int(started)}',
+                user_id=self.user_id or 0,
+                feature=self.feature,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total,
+                latency_ms=(time.time() - started) * 1000,
+                error_code=0 if not error else 1,
+                error_message=(error or '')[:500] or None,
+            )
+            db.session.add(row)
+            db.session.commit()
+        except Exception:  # noqa: BLE001 — 记账失败不能影响用户对话
+            try:
+                from models import db as _db
+                _db.session.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            log.warning('personal_agent.stream.usage_record_failed', exc_info=True)
 
     @staticmethod
     def _tool_aware_messages(messages) -> List[Dict[str, Any]]:

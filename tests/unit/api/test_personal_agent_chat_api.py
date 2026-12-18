@@ -421,3 +421,36 @@ def test_tool_get_task_reads_back_after_update(client, db_session, monkeypatch):
     with pytest.raises(PersonalAgentError):
         host.PlatformToolHost(other, other_profile).run(
             "get_task", {"task_id": task.id})
+
+
+def test_stream_records_usage_in_ai_request_log(client, db_session, monkeypatch):
+    """流式调用也要记账：预算读 ai_request_logs，不记账等于白嫖。"""
+    from personal_agent.contracts_chat import LLMResult
+    from api import personal_agent_chat_host as host
+    from models import AIRequestLog
+
+    class StreamPort:
+        def stream(self, request):
+            yield ('text_delta', 'ok')
+            yield ('usage', {'prompt_tokens': 40, 'completion_tokens': 10,
+                             'total_tokens': 50})
+
+    # 只替换「帧来源」，保留 PlatformLLMPort.stream 外层的记账逻辑
+    monkeypatch.setattr(host.PlatformLLMPort, '_stream_frames',
+                        lambda _self, spec: StreamPort().stream(None))
+    monkeypatch.setattr(host.PlatformLLMPort, 'complete',
+                        lambda _self, request: LLMResult(text='(x)'))
+    # 流式走的是「真 HTTP 端点」，需要一份可用的模型配置（测试用假地址）
+    monkeypatch.setenv('PERSONAL_AGENT_LLM_BASE_URL', 'http://llm.invalid/v1')
+    monkeypatch.setenv('PERSONAL_AGENT_LLM_API_KEY', 'test-key')
+    monkeypatch.setenv('PERSONAL_AGENT_LLM_MODEL', 'test-model')
+    user, _, _ = _make_model_ready(db_session)
+    _provision(client, user)
+    resp = client.post(f"{BASE_URL}/agents/personal/chat/stream",
+                       json={"text": "聊一句"}, headers=_headers(user))
+    assert resp.status_code == 200
+    # 计量是同步落库的（不依赖审计缓冲的定时 flush）
+    rows = AIRequestLog.query.filter_by(user_id=user.id,
+                                        feature='personal_agent_chat').all()
+    assert rows, 'stream usage not recorded'
+    assert sum(r.total_tokens for r in rows) >= 50
