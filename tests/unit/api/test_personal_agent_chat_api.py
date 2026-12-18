@@ -547,3 +547,29 @@ def test_cancel_reminder(client, db_session):
     out = tools.run("cancel_reminder", {"reminder_id": reminder.id})
     assert '已取消' in out
     assert reminder.status == 'cancelled'
+
+
+def test_reminder_lands_in_current_conversation(client, db_session):
+    """真实路径：通过对话（首轮会新建会话）设提醒，提醒要落在该会话，不是另起一条。"""
+    from datetime import datetime, timedelta
+    from models import PersonalAgentReminder
+    from api import personal_agent_chat_host as host
+    user, org, project = user_org_project(db_session)
+    _provision(client, user)
+    svc = host.service_for(user)
+    conv = client.post(f"{BASE_URL}/agents/personal/conversations",
+                       json={"title": "现在这条会话"}, headers=_headers(user)).get_json()["data"]
+    turn = host_chat_turn(text="提醒我一下", conversation_id=conv["id"])
+    _, profile = svc._profile()
+    tools = svc._tool_host(user, profile, turn, True)
+    tools.run("set_reminder", {
+        "content": "看一下日志",
+        "fire_at": (datetime.now() + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M"),
+    })
+    r = PersonalAgentReminder.query.filter_by(user_id=user.id).one()
+    assert r.conversation_id == conv["id"]
+
+
+def host_chat_turn(**kw):
+    from personal_agent.contracts_chat import ChatTurn
+    return ChatTurn(**kw)

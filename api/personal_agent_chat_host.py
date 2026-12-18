@@ -442,20 +442,28 @@ class PlatformToolHost(ToolHost):
     def __init__(self, user, profile, *, conversation_id=None):
         self.user = user
         self.profile = profile
-        # 当前会话：提醒等动作要落回用户正在说话的那条线程
-        self.conversation_id = conversation_id
-        self._base = chat.HostToolHost(profile, user,
-                                       extra_tools=_TASK_TOOLS,
-                                       extra_runners={
-                                           'create_task': self._create_task,
-                                           'list_my_tasks': self._list_my_tasks,
-                                           'current_time': self._current_time,
-                                           'update_task': self._update_task,
-                                           'get_task': self._get_task,
-                                           'set_reminder': self._set_reminder,
-                                           'list_reminders': self._list_reminders,
-                                           'cancel_reminder': self._cancel_reminder,
-                                       })
+        # 当前会话：提醒等动作要落回用户正在说话的那条线程。
+        # 允许传可调用对象：首轮发言时会话是在执行过程中才被创建的，
+        # 构造工具宿主时还拿不到 id。
+        self._conversation_ref = conversation_id
+        self._base = chat.HostToolHost(
+            profile, user,
+            extra_tools=_TASK_TOOLS,
+            extra_runners={
+                'create_task': self._create_task,
+                'list_my_tasks': self._list_my_tasks,
+                'current_time': self._current_time,
+                'update_task': self._update_task,
+                'get_task': self._get_task,
+                'set_reminder': self._set_reminder,
+                'list_reminders': self._list_reminders,
+                'cancel_reminder': self._cancel_reminder,
+            })
+
+    @property
+    def conversation_id(self):
+        ref = self._conversation_ref
+        return ref() if callable(ref) else ref
 
     def specs(self):
         return self._base.specs()
@@ -755,11 +763,20 @@ class _ChatAdapter:
     def _tool_host(self, owner, profile, turn, with_tools):
         if not with_tools:
             return chat.HostToolHost(profile, owner, extra_tools=())
-        conv = None
-        if turn.conversation_id is not None:
-            conv = chat.get_conversation(turn.conversation_id)
-        return PlatformToolHost(owner, profile,
-                                conversation_id=getattr(conv, 'id', None))
+        # 传可调用对象：动作执行时再解析「当前是哪个会话」（首轮发言会新建会话）
+        def _resolve_conv():
+            if turn.conversation_id is not None:
+                conv = chat.get_conversation(turn.conversation_id)
+                return getattr(conv, 'id', None)
+            try:
+                from models import PersonalAgentConversation
+                row = (PersonalAgentConversation.query
+                       .filter(PersonalAgentConversation.user_id == owner.id)
+                       .order_by(PersonalAgentConversation.id.desc()).first())
+                return getattr(row, 'id', None)
+            except Exception:  # noqa: BLE001
+                return None
+        return PlatformToolHost(owner, profile, conversation_id=_resolve_conv)
 
     def send(self, user, turn, *, with_tools: bool = True):
         owner, profile = self._profile()
