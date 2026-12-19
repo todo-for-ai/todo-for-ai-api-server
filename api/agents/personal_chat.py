@@ -122,6 +122,26 @@ def create_personal_conversation():
         return _error(e)
 
 
+@agents_bp.route('/personal/conversations/<int:conversation_id>', methods=['PATCH'])
+@unified_auth_required
+def rename_personal_conversation(conversation_id: int):
+    """给会话改名（空字符串表示清空标题）。"""
+    try:
+        payload = _body()
+        _unknown(payload, {'title'})
+        if 'title' not in payload:
+            raise PersonalAgentError('title is required')
+        from personal_agent.platform import chat_service as chat
+        from .. import personal_agent_host as pa_host
+        _, profile = pa_host.get_service()._owner_profile(
+            pa_host.caller_from_user(get_current_user()), provision=True)
+        conv = chat.rename_conversation(profile, conversation_id,
+                                        str(payload.get('title') or ''))
+        return ApiResponse.success(conv.to_dict(), 'Conversation renamed').to_response()
+    except PersonalAgentError as e:
+        return _error(e)
+
+
 @agents_bp.route('/personal/conversations/<int:conversation_id>', methods=['DELETE'])
 @unified_auth_required
 def delete_personal_conversation(conversation_id: int):
