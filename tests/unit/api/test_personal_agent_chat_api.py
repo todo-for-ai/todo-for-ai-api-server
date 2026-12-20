@@ -627,3 +627,21 @@ def test_connection_pool_config_supports_concurrent_streams():
     capacity = int(opts.get('pool_size', 5)) + int(opts.get('max_overflow', 0))
     assert capacity >= 10, f'连接池容量配置只有 {capacity}，并发流会打满'
     assert int(opts.get('pool_timeout', 20)) >= 20
+
+
+def test_rename_conversation_endpoint(client, db_session):
+    user, org, project = user_org_project(db_session)
+    _provision(client, user)
+    conv = client.post(f"{BASE_URL}/agents/personal/conversations",
+                       json={"title": "旧名字"}, headers=_headers(user)).get_json()["data"]
+    resp = client.patch(f"{BASE_URL}/agents/personal/conversations/{conv['id']}",
+                        json={"title": "新名字"}, headers=_headers(user))
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["data"]["title"] == "新名字"
+    # 别人的会话改不了
+    other = _make_user(db_session)
+    _make_org(db_session, other)
+    _provision(client, other)
+    r2 = client.patch(f"{BASE_URL}/agents/personal/conversations/{conv['id']}",
+                      json={"title": "x"}, headers=_headers(other))
+    assert r2.status_code == 404
