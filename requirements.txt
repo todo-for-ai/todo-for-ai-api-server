@@ -58,11 +58,12 @@ PyYAML>=6.0
 # Personal Agent（个人代理）契约与平台默认实现（源码在独立仓库
 # todo-for-ai/personal-agent）。宿主只做适配（见 api/personal_agent_host.py）。
 #
-# 用仓库内 vendored wheel，而不是 git 引用：personal-agent 的 GitHub 远端
-# 目前还不存在（gh repo view 报 Could not resolve），git 引用会让镜像构建
-# 与干净环境 pip install 直接失败。wheel 由 personal-agent 仓库 v0.2.1 构建：
+# 用仓库内 vendored wheel，而不是 git 引用：personal-agent 是**私有**仓库
+# （https://github.com/todo-for-ai/personal-agent，tag v0.2.1 已推），
+# git+https 在 Docker 构建里没有凭据会失败。wheel 由该仓库 v0.2.1 构建：
 #   python3 -m pip wheel --no-deps -w vendor /path/to/personal-agent
 # 升级流程：在 personal-agent 打 tag → 重建 wheel 覆盖 vendor/ → 同步版本号。
 ./vendor/personal_agent-0.2.1-py3-none-any.whl
-# 相对路径由 pip 相对 requirements.txt 解析；远端可用后也可改回：
-# personal-agent @ git+https://github.com/todo-for-ai/personal-agent.git@v0.2.1
+# 相对路径由 pip 相对 requirements.txt 解析。若构建环境能带私有仓库凭据
+# （例如 git config url."https://x-access-token:${TOKEN}@github.com/".insteadOf），
+# 可改回：personal-agent @ git+https://github.com/todo-for-ai/personal-agent.git@v0.2.1
