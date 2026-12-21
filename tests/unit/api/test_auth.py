@@ -91,3 +91,38 @@ def test_refresh_token_sub_is_string_and_usable(client):
                     headers={"Authorization": f"Bearer {refresh}"})
     assert r.status_code == 200, r.get_data(as_text=True)[:300]
     assert r.get_json()["data"]["access_token"]
+
+
+def test_legacy_int_sub_refresh_token_still_works(client):
+    """升级兼容：历史令牌的 sub 是 int，必须仍能刷新（否则在线用户全被登出）。
+
+    PyJWT ≥2.10 默认校验 sub 为字符串；`JWT_VERIFY_SUB=False` 放宽解码侧，
+    配合签发侧的 user_identity_loader 统一转 str。
+    """
+    import time
+
+    import jwt as pyjwt
+    from flask import current_app
+
+    secret = current_app.config["JWT_SECRET_KEY"]
+    legacy = pyjwt.encode(
+        {
+            "fresh": False, "iat": int(time.time()), "jti": "legacy-compat",
+            "type": "refresh", "sub": 1, "nbf": int(time.time()),
+            "csrf": "c", "exp": int(time.time()) + 3600,
+        },
+        secret, algorithm="HS256",
+    )
+
+    # sub 仍是 int（历史形状）
+    import base64, json
+    payload = json.loads(base64.urlsafe_b64decode(
+        legacy.split(".")[1] + "=" * (-len(legacy.split(".")[1]) % 4)))
+    assert isinstance(payload["sub"], int)
+
+    r = client.post("/todo-for-ai/api/v1/auth/refresh",
+                    headers={"Authorization": f"Bearer {legacy}"})
+    # 用户 1 若不存在会 404；关键是**不能**因 sub 类型返回 401 invalid_token
+    assert r.status_code in (200, 404), r.get_data(as_text=True)[:200]
+    if r.status_code == 200:
+        assert r.get_json()["data"]["access_token"]

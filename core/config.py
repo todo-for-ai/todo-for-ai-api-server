@@ -106,6 +106,10 @@ class Config:
     # JWT 配置
     JWT_SECRET_KEY = os.environ.get('JWT_SECRET_KEY') or SECRET_KEY
     JWT_ACCESS_TOKEN_EXPIRES = 86400  # 1 day (24 hours)
+    # PyJWT ≥2.10 默认校验 sub 必须是字符串；历史令牌的 sub 是 int，
+    # 开着会把老用户全部登出。签发侧已统一转 str（user_identity_loader），
+    # 这里放宽解码侧，保证升级期间新旧令牌都能用。
+    JWT_VERIFY_SUB = False
     JWT_REFRESH_TOKEN_EXPIRES = 2592000  # 30 days (1 month)
 
     # Redis 配置（默认本地启动无密码）
