@@ -58,6 +58,14 @@ class GitHubService:
         if isinstance(app.config.get('JWT_REFRESH_TOKEN_EXPIRES'), int):
             app.config['JWT_REFRESH_TOKEN_EXPIRES'] = timedelta(seconds=app.config['JWT_REFRESH_TOKEN_EXPIRES'])
         
+        # 身份统一转字符串。
+        # flask-jwt-extended ≥4.6 要求 JWT 的 sub 必须是 str：`create_refresh_token`
+        # 若传 int 会生成「能签出但解不开」的令牌（解码时 invalid_token）。
+        # 这里注册 loader 兜住所有生成点，同时兼容历史的 int 令牌。
+        @self.jwt_manager.user_identity_loader
+        def _coerce_identity(identity):
+            return str(identity)
+
         self._register_jwt_handlers()
     
     def _register_jwt_handlers(self):

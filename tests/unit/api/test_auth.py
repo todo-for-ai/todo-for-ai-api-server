@@ -63,3 +63,31 @@ class TestAuthAPI:
 
         # Should redirect to Google or fail with error
         assert response.status_code in [302, 307, 200, 404, 500]
+
+
+def test_refresh_token_sub_is_string_and_usable(client):
+    """refresh token 的 sub 必须是 str，且能换出新令牌。
+
+    回归：`create_refresh_token(identity=user.id)` 传 int 时，flask-jwt-extended
+    ≥4.6 会签出「解不开」的令牌（/auth/refresh 恒 401 invalid_token），
+    等于全平台的令牌续期都是坏的。修复方式是在 JWTManager 上注册
+    user_identity_loader 统一转 str。
+    """
+    import base64
+    import json
+    import re
+    import urllib.parse
+
+    resp = client.get("/todo-for-ai/api/v1/auth/login/guest", follow_redirects=False)
+    assert resp.status_code == 302
+    loc = resp.headers["Location"]
+    refresh = urllib.parse.unquote(re.search(r"refresh_token=([^&\s]+)", loc).group(1))
+
+    sub = json.loads(base64.urlsafe_b64decode(
+        refresh.split(".")[1] + "=" * (-len(refresh.split(".")[1]) % 4)))["sub"]
+    assert isinstance(sub, str), f"sub 应为 str，实际 {type(sub).__name__}"
+
+    r = client.post("/todo-for-ai/api/v1/auth/refresh",
+                    headers={"Authorization": f"Bearer {refresh}"})
+    assert r.status_code == 200, r.get_data(as_text=True)[:300]
+    assert r.get_json()["data"]["access_token"]
