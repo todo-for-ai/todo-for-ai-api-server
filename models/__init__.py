@@ -77,6 +77,7 @@ from .notification_channel import NotificationChannel, NotificationScopeType, No
 from .notification_delivery import NotificationDelivery, NotificationDeliveryStatus
 from .notification_event import NotificationEvent
 from .user_notification import UserNotification
+from .inbox_message import InboxMessage
 from .agent_role_template import AgentRoleTemplate, AgentRoleTemplateStatus
 from .workspace_runtime_setting import WorkspaceRuntimeSetting
 from .agent_team import AgentTeam, AgentTeamStatus, AgentTeamMember, AgentTeamMemberRole
@@ -263,6 +264,7 @@ __all__ = [
     'NotificationDeliveryStatus',
     'NotificationEvent',
     'UserNotification',
+    'InboxMessage',
     'AgentRoleTemplate',
     'WorkspaceRuntimeSetting',
     'AgentRoleTemplateStatus',
