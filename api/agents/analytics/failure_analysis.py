@@ -5,7 +5,6 @@ Agent failure analysis, resource usage, and error pattern endpoints.
 from datetime import datetime, timedelta
 
 from flask import request
-from sqlalchemy import func
 
 from core.dashboard_cache import dashboard_cached
 from .._shared import (
@@ -49,7 +48,7 @@ def agent_run_resource_usage():
         AgentRun.query
         .filter(
             AgentRun.agent_id.in_(agent_ids),
-            AgentRun.status == AgentRunStatus.COMPLETED,
+            AgentRun.status == AgentRunStatus.SUCCEEDED,
             AgentRun.ended_at >= since,
             AgentRun.started_at.isnot(None),
             AgentRun.ended_at.isnot(None),
@@ -274,38 +273,48 @@ def agent_run_resource_trend():
 
     since = datetime.utcnow() - timedelta(days=days)
 
-    # Aggregate per (agent_id, date)
+    # 聚合放在 Python 中完成，避免 `extract(epoch ...)` 在 MySQL/SQLite 不可移植
     rows = (
         AgentRun.query
         .join(Agent, AgentRun.agent_id == Agent.id)
         .filter(
             Agent.id.in_([a.id for a in accessible_user_agents(user)]),
             AgentRun.started_at >= since,
+            AgentRun.started_at.isnot(None),
+            AgentRun.ended_at.isnot(None),
         )
         .with_entities(
             AgentRun.agent_id,
             Agent.name,
-            func.date(AgentRun.started_at).label("run_date"),
-            func.count(AgentRun.id).label("run_count"),
-            func.avg(
-                func.extract("epoch", AgentRun.ended_at - AgentRun.started_at)
-            ).label("avg_duration"),
+            AgentRun.started_at,
+            AgentRun.ended_at,
         )
-        .group_by(AgentRun.agent_id, Agent.name, func.date(AgentRun.started_at))
         .all()
     )
 
     # Build per-agent daily series
     agent_data = {}  # agent_id -> {name, days: {date: {count, avg_dur}}}
-    for aid, aname, rdate, cnt, avg_dur in rows:
-        if aid not in agent_data:
-            agent_data[aid] = {"name": aname or f"Agent#{aid}", "days": {}, "total_runs": 0}
-        date_str = rdate.isoformat() if hasattr(rdate, 'isoformat') else str(rdate)
-        agent_data[aid]["days"][date_str] = {
-            "count": cnt,
-            "avg_duration": round(float(avg_dur), 1) if avg_dur else 0.0,
-        }
-        agent_data[aid]["total_runs"] += cnt
+    agg = {}  # agent_id -> {name, days: {date: {count, total_seconds}}}
+    for aid, aname, started_at, ended_at in rows:
+        dur = (ended_at - started_at).total_seconds()
+        if dur < 0:
+            continue
+        date_str = started_at.date().isoformat() if hasattr(started_at, 'date') else str(started_at)[:10]
+        info = agg.setdefault(aid, {"name": aname or f"Agent#{aid}", "days": {}})
+        day = info["days"].setdefault(date_str, {"count": 0, "total_seconds": 0.0})
+        day["count"] += 1
+        day["total_seconds"] += dur
+
+    for aid, info in agg.items():
+        days_map = {}
+        total_runs = 0
+        for date_str, day in info["days"].items():
+            days_map[date_str] = {
+                "count": day["count"],
+                "avg_duration": round(day["total_seconds"] / day["count"], 1) if day["count"] else 0.0,
+            }
+            total_runs += day["count"]
+        agent_data[aid] = {"name": info["name"], "days": days_map, "total_runs": total_runs}
 
     # Generate full date range
     date_range = []

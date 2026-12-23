@@ -60,7 +60,6 @@ from .._shared import (  # noqa: E402
     record_task_event,
     apply_assignment_update,
 )
-from sqlalchemy import func
 from .conditions import _RUNTIME_OVERRIDABLE_KEYS
 from .routes import _workflow_owned_by_user
 @agents_bp.route("/workflows/<int:workflow_id>/versions", methods=["GET"])
@@ -474,13 +473,13 @@ def workflow_step_dependency_bottleneck():
         if not has_dep:
             continue
 
-        # Get average duration per step_key from completed step runs
+        # Get average duration per step_key from completed step runs.
+        # 在 Python 中求平均，避免 `extract(epoch ...)` 在 MySQL/SQLite 不可移植。
         step_dur_rows = (
             db.session.query(
                 WorkflowStepRun.step_key,
-                func.avg(
-                    func.extract("epoch", WorkflowStepRun.finished_at - WorkflowStepRun.started_at)
-                ),
+                WorkflowStepRun.started_at,
+                WorkflowStepRun.finished_at,
             )
             .join(WorkflowRun, WorkflowStepRun.run_id == WorkflowRun.id)
             .filter(
@@ -490,10 +489,19 @@ def workflow_step_dependency_bottleneck():
                 WorkflowStepRun.finished_at.isnot(None),
                 WorkflowStepRun.started_at >= since,
             )
-            .group_by(WorkflowStepRun.step_key)
             .all()
         )
-        avg_durations = {row[0]: float(row[1]) if row[1] else 0.0 for row in step_dur_rows}
+        dur_buckets: dict = {}
+        for step_key, started_at, finished_at in step_dur_rows:
+            dur = (finished_at - started_at).total_seconds()
+            if dur < 0:
+                continue
+            dur_buckets.setdefault(step_key, []).append(dur)
+        avg_durations = {
+            step_key: sum(vals) / len(vals)
+            for step_key, vals in dur_buckets.items()
+            if vals
+        }
 
         # Only include steps that have actual execution data
         active_steps = {k: v for k, v in step_defs.items() if k in avg_durations}
