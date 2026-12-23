@@ -111,6 +111,9 @@ class Config:
     # 这里放宽解码侧，保证升级期间新旧令牌都能用。
     JWT_VERIFY_SUB = False
     JWT_REFRESH_TOKEN_EXPIRES = 2592000  # 30 days (1 month)
+    # SSE / EventSource 通过 ?token=<JWT> 携带登录令牌，仅由
+    # unified_sse_auth_required 显式指定 locations=['query_string'] 时生效。
+    JWT_QUERY_STRING_NAME = 'token'
 
     # Redis 配置（默认本地启动无密码）
     REDIS_ENABLED = os.environ.get('REDIS_ENABLED', 'true').lower() == 'true'
