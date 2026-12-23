@@ -212,6 +212,38 @@ class TestDashboardCachedDecorator:
         assert r4.get_json()["user"] == 2
         assert len(calls) == 3
 
+    def test_shared_namespace_does_not_mix_views(self, app):
+        test_app = Flask(__name__)
+        test_app.config["DASHBOARD_CACHE_ENABLED"] = True
+        test_app.config["REDIS_ENABLED"] = False
+        calls = []
+
+        @test_app.before_request
+        def _set_user():
+            g.current_user = SimpleNamespace(id=1)
+
+        @test_app.route("/events")
+        @dashboard_cached("security_events")
+        def events():
+            calls.append("events")
+            return jsonify({"shape": "items", "call": len(calls)})
+
+        @test_app.route("/trend")
+        @dashboard_cached("security_events")
+        def trend():
+            calls.append("trend")
+            return jsonify({"shape": "days", "call": len(calls)})
+
+        client = test_app.test_client()
+        r1 = client.get("/events")
+        r2 = client.get("/trend")
+        assert r1.get_json() == {"shape": "items", "call": 1}
+        assert r2.get_json() == {"shape": "days", "call": 2}
+        # 各自路由仍命中缓存
+        assert client.get("/events").get_json() == {"shape": "items", "call": 1}
+        assert client.get("/trend").get_json() == {"shape": "days", "call": 2}
+        assert calls == ["events", "trend"]
+
     def test_non_200_and_post_not_cached(self, app):
         test_app = Flask(__name__)
         test_app.config["DASHBOARD_CACHE_ENABLED"] = True

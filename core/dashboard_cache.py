@@ -187,7 +187,8 @@ def dashboard_cached(namespace: Optional[str] = None,
     这样装饰器内可以通过 ``g.current_user`` 读取已认证用户并隔离缓存。
     """
     def decorator(view):
-        cache_namespace = namespace or f"{view.__module__}.{view.__name__}"
+        view_identifier = f"{view.__module__}.{view.__name__}"
+        cache_namespace = namespace or view_identifier
 
         @wraps(view)
         def wrapper(*args, **kwargs):
@@ -199,7 +200,9 @@ def dashboard_cached(namespace: Optional[str] = None,
             if user_id is None:
                 return view(*args, **kwargs)
 
-            identifier = _canonical_request_identifier()
+            # 多个接口可显式共享 namespace（如 security_events）；
+            # identifier 必须包含视图标识，避免同参数下不同接口互相串缓存。
+            identifier = f"{view_identifier}:{_canonical_request_identifier()}"
             cached_payload = get_cached_value(
                 user_id, cache_namespace, identifier, ttl_seconds=ttl_seconds
             )
