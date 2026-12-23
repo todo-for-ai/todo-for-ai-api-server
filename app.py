@@ -251,6 +251,7 @@ def register_blueprints(app):
     from api.system_monitor import system_monitor_bp
     from api.execution_nodes import execution_nodes_bp
     from api.federation import federation_bp
+    from api.client_sessions import client_sessions_bp
 
     app.register_blueprint(auth_bp, url_prefix='/todo-for-ai/api/v1/auth')
     app.register_blueprint(memory_bp, url_prefix='/todo-for-ai/api/v1/memory')
@@ -338,6 +339,7 @@ def register_blueprints(app):
     app.register_blueprint(deploy_check_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(system_monitor_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(execution_nodes_bp, url_prefix='/todo-for-ai/api/v1')
+    app.register_blueprint(client_sessions_bp, url_prefix='/todo-for-ai/api/v1')
     app.register_blueprint(federation_bp, url_prefix='/todo-for-ai/api/v1')
 
 
