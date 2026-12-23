@@ -68,3 +68,8 @@ PyYAML>=6.0
 # 相对路径由 pip 相对 requirements.txt 解析。若构建环境能带私有仓库凭据
 # （例如 git config url."https://x-access-token:${TOKEN}@github.com/".insteadOf），
 # 可改回：personal-agent @ git+https://github.com/todo-for-ai/personal-agent-backend.git@v0.2.1
+
+# 客户端接入层（接口契约 + 多客户端适配器 + Claude Code hooks 上报）。
+# 源码在独立私有仓库 todo-for-ai/agent-clients（tag/commit 对应 wheel 构建）。
+# 升级流程：在 agent-clients 改完并打 tag → python3 -m pip wheel --no-deps -w vendor ~/github/todo-for-ai/agent-clients → 同步版本号。
+./vendor/agent_clients-0.1.0-py3-none-any.whl

@@ -144,6 +144,13 @@ from .conflicts import (
     ConflictStatus,
     ConflictResolutionStrategy,
 )
+from .client_session import (
+    ClientSession,
+    ClientSessionEvent,
+    CLIENT_SESSION_STATES,
+    CLIENT_SESSION_TERMINAL_STATES,
+    DEFAULT_CLIENT_STALE_SECONDS,
+)
 from .personal_agent import (
     PersonalAgentProfile,
     PersonalAgentDelegation,
@@ -305,6 +312,11 @@ __all__ = [
     'PersonalAgentConversation',
     'PersonalAgentChatMessage',
     'PersonalAgentReminder',
+    'ClientSession',
+    'ClientSessionEvent',
+    'CLIENT_SESSION_STATES',
+    'CLIENT_SESSION_TERMINAL_STATES',
+    'DEFAULT_CLIENT_STALE_SECONDS',
     'DelegationStatus',
     'AgentSandbox',
     'SandboxExecution',
