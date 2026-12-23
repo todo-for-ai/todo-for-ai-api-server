@@ -7,8 +7,9 @@ from __future__ import annotations  # Py3.9 兼容 PEP 604 类型注解
 from datetime import datetime, timedelta
 
 from flask import request
-from sqlalchemy import case, func
+from sqlalchemy import case, func, or_
 
+from core.dashboard_cache import dashboard_cached
 from ._shared import (
     agents_bp,
     ApiResponse,
@@ -52,9 +53,18 @@ def _hourly_group_expr(dialect_name, column):
     return func.date_format(column, "%Y-%m-%d %H:00")
 
 
+def _current_dialect_name():
+    """获取当前会话绑定的数据库方言名。"""
+    try:
+        bind = db.session.get_bind()
+        return bind.dialect.name if bind is not None else "mysql"
+    except Exception:  # noqa: BLE001
+        return "mysql"
+
+
 def _hourly_assignment_trend(agent_id, since):
     """某 Agent 窗口内按小时的分配量趋势；方言不匹配时返回空列表。"""
-    dialect = db.session.bind.dialect.name if db.session.bind is not None else "mysql"
+    dialect = _current_dialect_name()
     try:
         group_expr = _hourly_group_expr(dialect, TaskAssignment.created_at)
         rows = (
@@ -76,8 +86,40 @@ def _hourly_assignment_trend(agent_id, since):
     return [{"hour": str(h), "count": c} for h, c in rows]
 
 
+def _hourly_assignment_trends(agent_ids, since):
+    """批量版 `_hourly_assignment_trend`：一次查询返回 {agent_id: trend}。"""
+    if not agent_ids:
+        return {}
+    dialect = _current_dialect_name()
+    try:
+        hour_expr = _hourly_group_expr(dialect, TaskAssignment.created_at)
+        rows = (
+            db.session.query(
+                TaskAssignment.agent_id.label("agent_id"),
+                hour_expr.label("hour"),
+                func.count(TaskAssignment.id).label("count"),
+            )
+            .filter(
+                TaskAssignment.agent_id.in_(agent_ids),
+                TaskAssignment.created_at >= since,
+            )
+            .group_by(TaskAssignment.agent_id, hour_expr)
+            .order_by("agent_id", "hour")
+            .all()
+        )
+    except Exception:  # noqa: BLE001 - 趋势是展示信息，不阻断监控接口
+        db.session.rollback()
+        return {}
+
+    trends = {}
+    for agent_id, hour, count in rows:
+        trends.setdefault(agent_id, []).append({"hour": str(hour), "count": count})
+    return trends
+
+
 @agents_bp.route("/dashboard/metrics", methods=["GET"])
 @unified_auth_required
+@dashboard_cached("agents_dashboard")
 def collaboration_metrics():
     """Aggregate collaboration metrics for the dashboard.
 
@@ -333,6 +375,7 @@ def collaboration_metrics():
 
 @agents_bp.route("/dashboard/agent-monitor", methods=["GET"])
 @unified_auth_required
+@dashboard_cached("agents_dashboard")
 def agent_monitor():
     """Real-time Agent status monitoring with historical trends.
 
@@ -355,6 +398,66 @@ def agent_monitor():
 
         AGENT_OFFLINE_AFTER_SECONDS = 30 * 60
         now = datetime.utcnow()
+        agent_ids = [agent.id for agent in agents]
+
+        # 批量加载各 Agent 的关联数据，避免逐 Agent 查询（N+1）。
+        active_assignments_by_agent = {agent_id: [] for agent_id in agent_ids}
+        reputation_by_agent = {}
+        experience_counts = {}
+        cross_project_counts = {agent_id: 0 for agent_id in agent_ids}
+        activity_trends = {}
+        if agent_ids:
+            from sqlalchemy.orm import joinedload
+
+            assignment_rows = (
+                TaskAssignment.query
+                .options(joinedload(TaskAssignment.task))
+                .filter(
+                    TaskAssignment.agent_id.in_(agent_ids),
+                    TaskAssignment.state.in_(ACTIVE_ASSIGNMENT_STATES),
+                )
+                .all()
+            )
+            for assignment in assignment_rows:
+                active_assignments_by_agent.setdefault(assignment.agent_id, []).append(assignment)
+
+            reputation_rows = AgentReputation.query.filter(
+                AgentReputation.agent_id.in_(agent_ids)
+            ).all()
+            for rep in reputation_rows:
+                reputation_by_agent.setdefault(rep.agent_id, rep)
+
+            exp_rows = (
+                db.session.query(
+                    AgentExperience.agent_id,
+                    AgentExperience.is_shared,
+                    func.count(AgentExperience.id),
+                )
+                .filter(
+                    AgentExperience.agent_id.in_(agent_ids),
+                    AgentExperience.is_valid.is_(True),
+                )
+                .group_by(AgentExperience.agent_id, AgentExperience.is_shared)
+                .all()
+            )
+            for agent_id, is_shared, count in exp_rows:
+                counts = experience_counts.setdefault(agent_id, {"total": 0, "shared": 0})
+                counts["total"] += count
+                if is_shared:
+                    counts["shared"] += count
+
+            activity_trends = _hourly_assignment_trends(agent_ids, since)
+
+            cross_rows = CrossProjectAgent.query.filter(
+                CrossProjectAgent.agent_id.in_(agent_ids),
+                CrossProjectAgent.is_active.is_(True),
+                or_(
+                    CrossProjectAgent.expires_at.is_(None),
+                    CrossProjectAgent.expires_at > now,
+                ),
+            ).all()
+            for cross in cross_rows:
+                cross_project_counts[cross.agent_id] = cross_project_counts.get(cross.agent_id, 0) + 1
 
         monitor_data = []
         for agent in agents:
@@ -366,10 +469,7 @@ def agent_monitor():
                 real_status = agent.status.value if agent.status else "unknown"
 
             # Current workload
-            active_assignments = TaskAssignment.query.filter(
-                TaskAssignment.agent_id == agent.id,
-                TaskAssignment.state.in_(ACTIVE_ASSIGNMENT_STATES),
-            ).all()
+            active_assignments = active_assignments_by_agent.get(agent.id, [])
 
             current_tasks = []
             for a in active_assignments[:5]:
@@ -380,25 +480,20 @@ def agent_monitor():
                 current_tasks.append(task_info)
 
             # Reputation
-            rep = AgentReputation.query.filter_by(agent_id=agent.id).first()
+            rep = reputation_by_agent.get(agent.id)
             rep_data = rep.to_dict() if rep else None
 
             # Recent experience count
-            exp_count = AgentExperience.query.filter_by(
-                agent_id=agent.id, is_valid=True,
-            ).count()
-            shared_exp_count = AgentExperience.query.filter_by(
-                agent_id=agent.id, is_shared=True, is_valid=True,
-            ).count()
+            counts = experience_counts.get(agent.id, {"total": 0, "shared": 0})
+            exp_count = counts["total"]
+            shared_exp_count = counts["shared"]
 
             # Hourly activity trend (assignments created per hour)。
             # 按方言选分组表达式：MySQL 无 strftime/date_trunc，用 DATE_FORMAT。
-            hourly_activity = _hourly_assignment_trend(agent.id, since)
-
-            trend = hourly_activity
+            trend = activity_trends.get(agent.id, [])
 
             # Cross-project access
-            cross_projects = CrossProjectAgent.get_active_for_agent(agent.id)
+            cross_project_count = cross_project_counts.get(agent.id, 0)
 
             monitor_data.append({
                 "agent_id": agent.id,
@@ -413,7 +508,7 @@ def agent_monitor():
                 "reputation": rep_data,
                 "experience_count": exp_count,
                 "shared_experience_count": shared_exp_count,
-                "cross_project_count": len(cross_projects),
+                "cross_project_count": cross_project_count,
                 "activity_trend": trend,
             })
 

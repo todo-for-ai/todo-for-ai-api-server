@@ -6,10 +6,14 @@ from core.redis_client import get_redis_client
 
 
 def _delete_keys_by_pattern(client, pattern):
-    keys = list(client.scan_iter(match=pattern, count=200))
-    if keys:
-        client.delete(*keys)
-    return len(keys)
+    try:
+        keys = list(client.scan_iter(match=pattern, count=200))
+        if keys:
+            client.delete(*keys)
+        return len(keys)
+    except Exception:
+        # 缓存失效失败不能阻塞业务写入；缓存条目会按 TTL 自然过期
+        return 0
 
 
 def invalidate_user_caches(user_id, invalidate_dashboard=False):
@@ -38,6 +42,11 @@ def invalidate_user_caches(user_id, invalidate_dashboard=False):
             prefix = f"user:{user_id}:"
             for key in [k for k in dashboard_fallback_cache.keys() if k.startswith(prefix)]:
                 dashboard_fallback_cache.pop(key, None)
+        except Exception:
+            pass
+        try:
+            from core.dashboard_cache import clear_local_analytics_cache
+            clear_local_analytics_cache(user_id)
         except Exception:
             pass
 

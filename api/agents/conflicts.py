@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from flask import request
 from sqlalchemy import func
 
+from core.dashboard_cache import dashboard_cached
 from ._shared import (
     agents_bp,
     ApiResponse,
@@ -42,6 +43,7 @@ from ._shared import (
 
 @agents_bp.route("/conflicts/sandbox-correlation", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def conflicts_sandbox_correlation():
     """Cross-dimension correlation between Agent conflicts and sandbox
     violations.
@@ -492,6 +494,7 @@ def resolve_conflict(conflict_id):
 
 @agents_bp.route("/conflicts/dashboard", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def conflicts_dashboard():
     """Aggregate conflict stats for the current user."""
     user = get_current_user()
@@ -550,6 +553,7 @@ def conflicts_dashboard():
 
 @agents_bp.route("/conflicts/by-agent", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def conflicts_by_agent():
     """Per-Agent conflict involvement counts for the current user.
 
@@ -589,6 +593,7 @@ def conflicts_by_agent():
 
 @agents_bp.route("/conflicts/strategy-stats", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def conflicts_strategy_stats():
     """Resolution strategy effectiveness for the current user.
 
@@ -651,6 +656,7 @@ def conflicts_strategy_stats():
 
 @agents_bp.route("/conflicts/trend", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def conflicts_trend():
     """Daily conflict detection vs resolution counts for the current user.
 

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from flask import request
 from sqlalchemy import func
 
+from core.dashboard_cache import dashboard_cached
 from ._shared import (
     agents_bp,
     ApiResponse,
@@ -220,6 +221,7 @@ def resolve_protocol(protocol_id):
 
 @agents_bp.route("/protocols/analytics", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def protocol_analytics():
     """Analytics for collaboration protocols: usage, resolution rates, participation.
 
@@ -527,6 +529,7 @@ def _try_resolve_protocol(protocol):
 
 @agents_bp.route("/protocol-decision-latency", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def protocol_decision_latency():
     """Collaboration protocol decision latency analysis.
 

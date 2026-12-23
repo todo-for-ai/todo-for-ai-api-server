@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from flask import request
 from sqlalchemy import func
 
+from core.dashboard_cache import dashboard_cached
 from .._shared import (
     agents_bp,
     ApiResponse,
@@ -32,6 +33,7 @@ from .._shared import (
 
 @agents_bp.route("/capability-gap-analysis", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_capability_gap_analysis():
     """Analyze capability gaps for each agent.
 
@@ -168,6 +170,7 @@ def agent_capability_gap_analysis():
 
 @agents_bp.route("/skill-matching", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_skill_matching():
     """Agent skill matching recommendation.
 
@@ -256,6 +259,7 @@ def agent_skill_matching():
 
 @agents_bp.route("/specialization-evolution", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_specialization_evolution():
     """Track how each Agent's domain coverage evolves over time.
 
@@ -338,6 +342,7 @@ def agent_specialization_evolution():
 
 @agents_bp.route("/capability-supply-demand", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def capability_supply_demand():
     """Analyze supply vs demand for each capability.
 

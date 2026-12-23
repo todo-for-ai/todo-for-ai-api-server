@@ -128,7 +128,7 @@ def _invalidate_project_users(project_id):
     ).all()
     user_ids.update([row.user_id for row in member_rows])
     for user_id in user_ids:
-        invalidate_user_caches(user_id)
+        invalidate_user_caches(user_id, invalidate_dashboard=True)
 
 
 def _tasks_cache_get(key):

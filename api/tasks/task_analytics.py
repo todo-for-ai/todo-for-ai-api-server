@@ -2,6 +2,7 @@
 Tasks API - analytics and trend routes.
 """
 
+from core.dashboard_cache import dashboard_cached
 from ._shared import (
     tasks_bp,
     datetime,
@@ -27,6 +28,7 @@ from ._shared import (
 
 @tasks_bp.route('/stats', methods=['GET'])
 @unified_auth_required
+@dashboard_cached()
 def task_stats():
     """Aggregate task lifecycle stats for the current user's projects.
 
@@ -163,6 +165,7 @@ def task_stats():
 
 @tasks_bp.route('/overdue-trend', methods=['GET'])
 @unified_auth_required
+@dashboard_cached()
 def task_overdue_trend():
     """Daily overdue task trend by due_date for the current user.
 
@@ -230,6 +233,7 @@ def task_overdue_trend():
 
 @tasks_bp.route('/overdue-by-assignee', methods=['GET'])
 @unified_auth_required
+@dashboard_cached()
 def task_overdue_by_assignee():
     """Overdue task count grouped by assignee (Agent) for the current user.
 
@@ -320,6 +324,7 @@ def task_overdue_by_assignee():
 
 @tasks_bp.route('/overdue-clustering', methods=['GET'])
 @unified_auth_required
+@dashboard_cached()
 def task_overdue_clustering():
     """Overdue task clustering analysis by project and priority for the current user.
 
@@ -393,6 +398,7 @@ def task_overdue_clustering():
 
 @tasks_bp.route('/priority-trend', methods=['GET'])
 @unified_auth_required
+@dashboard_cached()
 def task_priority_trend():
     """Daily task priority distribution trend for the current user.
 
@@ -462,6 +468,7 @@ def task_priority_trend():
 
 @tasks_bp.route("/dependency-chain", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def task_dependency_chain():
     """Analyze task dependency chains for the current user.
 
@@ -531,6 +538,7 @@ def task_dependency_chain():
 
 @tasks_bp.route("/rework-analysis", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def task_rework_analysis():
     """Analyze task rework — tasks reverted from done/review to in_progress/todo.
 
