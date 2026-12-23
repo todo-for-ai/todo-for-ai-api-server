@@ -34,7 +34,9 @@ CLIENT_SESSION_STATES = (
     'completed', 'failed', 'stopped',
 )
 CLIENT_SESSION_TERMINAL_STATES = frozenset(('completed', 'failed', 'stopped'))
-CLIENT_SESSION_COMMAND_KINDS = ('message', 'interrupt', 'stop', 'resume', 'budget')
+CLIENT_SESSION_COMMAND_KINDS = (
+    'message', 'interrupt', 'stop', 'resume', 'takeover', 'handback', 'budget',
+)
 CLIENT_SESSION_COMMAND_STATUSES = ('pending', 'delivered', 'done', 'failed', 'ignored')
 CLIENT_SESSION_BUDGET_POLICIES = ('pause', 'stop')
 DEFAULT_CLIENT_STALE_SECONDS = 90
@@ -241,7 +243,7 @@ class ClientSessionCommand(BaseModel):
     session_key = Column(String(128), nullable=False, index=True, comment='Client-side session key')
     user_id = Column(Integer, ForeignKey('users.id'), nullable=False, comment='Owner user ID')
 
-    kind = Column(String(32), nullable=False, comment='message|interrupt|stop|resume|budget')
+    kind = Column(String(32), nullable=False, comment='message|interrupt|stop|resume|takeover|handback|budget')
     payload = Column(JSON, comment='Command payload')
     status = Column(String(16), nullable=False, default='pending', comment='pending|delivered|done|failed|ignored')
     result = Column(Text, comment='Client execution result / error')
