@@ -1,7 +1,7 @@
 # Personal Agent（个人代理）—— 宿主侧接入说明
 
 本仓里的个人代理**不含业务实现**：实现与接口契约都在独立仓库
-`todo-for-ai/personal-assistant-backend`（原仓库名 `personal-agent`；包名 `personal_agent`）。
+`todo-for-ai/personal-agent-backend`（原仓库名 `personal-agent`；包名 `personal_agent`）。
 本仓只做五件事：
 
 | 文件 | 职责 |
@@ -29,7 +29,7 @@ service = get_pa_service('remote', base_url='https://pa.example.com', token=...)
 
 ## 契约与文档
 
-- 接口契约：`personal-assistant-backend` 仓库 `docs/CONTRACT.md`
+- 接口契约：`personal-agent-backend` 仓库 `docs/CONTRACT.md`
 - 宿主 ORM 需要提供什么：`docs/ORM.md`
 - 迁移与报文兼容：`docs/COMPAT.md`
 - 平台现状与取舍：根仓 `docs/PERSONAL_AGENT.md`
@@ -37,7 +37,7 @@ service = get_pa_service('remote', base_url='https://pa.example.com', token=...)
 ## 本地联调
 
 ```bash
-pip install -e /path/to/personal-assistant-backend          # 或用 PYTHONPATH 指向其 src
+pip install -e /path/to/personal-agent-backend          # 或用 PYTHONPATH 指向其 src
 python3 -m pytest tests/unit/api/test_personal_agent_api.py \
                  tests/unit/api/test_agent_personal_runtime_api.py -q
 ```
@@ -45,7 +45,7 @@ python3 -m pytest tests/unit/api/test_personal_agent_api.py \
 # 对话能力（v0.2，2026-12-18）
 
 v0.1 的个人代理只有「协作骨架」（画像/记忆/私信/委托）。v0.2 让它成为
-**能对话、能动手**的助手。契约在 `personal-assistant-backend`（包 `personal_agent`）
+**能对话、能动手**的助手。契约在 `personal-agent-backend`（包 `personal_agent`）
 的 `contracts_chat.py`，
 领域逻辑在 `platform/chat_service.py`；本仓库只做三件宿主适配。
 
@@ -103,11 +103,11 @@ v0.1 的个人代理只有「协作骨架」（画像/记忆/私信/委托）。
 
 ## 部署注意
 
-独立包源码仓库是 `todo-for-ai/personal-assistant-backend`（原 `personal-agent`），
+独立包源码仓库是 `todo-for-ai/personal-agent-backend`（原 `personal-agent`），
 `requirements.txt` 仍用**仓库内 vendored wheel**
 （`vendor/personal_agent-0.2.1-py3-none-any.whl`，分发包名未变）；两个
 Dockerfile 都会把 `vendor/` 复制到 `/app/vendor`。升级流程：在
-`personal-assistant-backend` 打 tag → `pip wheel --no-deps -w vendor` → 提交新 wheel 并同步 requirements。
+`personal-agent-backend` 打 tag → `pip wheel --no-deps -w vendor` → 提交新 wheel 并同步 requirements。
 
 ## 验证
 
@@ -117,5 +117,5 @@ python3 -m pytest tests/unit/api/test_personal_agent_api.py \
                  tests/unit/api/test_agent_personal_runtime_api.py \
                  tests/unit/api/test_personal_agent_chat_api.py -q --no-cov
 # 独立包：57 条
-cd ../personal-assistant-backend && PYTHONPATH=src python3 -m pytest -q
+cd ../personal-agent-backend && PYTHONPATH=src python3 -m pytest -q
 ```

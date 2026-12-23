@@ -21,7 +21,7 @@ RUN apt-get update && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# 复制依赖文件与 vendored 的 personal-assistant-backend（包 personal_agent）wheel
+# 复制依赖文件与 vendored 的 personal-agent-backend（包 personal_agent）wheel
 # （requirements 用仓库内 wheel，构建自包含）
 COPY requirements.txt .
 COPY vendor/ ./vendor/
