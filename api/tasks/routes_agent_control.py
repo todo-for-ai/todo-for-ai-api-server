@@ -3,6 +3,7 @@
 from api.base import ApiResponse
 from api.agent_common import write_agent_audit
 from core.auth import unified_auth_required, get_current_user
+from services.project_access import user_can_edit_project
 from models import (
     db,
     Task,
@@ -33,7 +34,7 @@ def stop_agent_execution(task_id):
     task = Task.query.get(task_id)
     if not task:
         return ApiResponse.error('Task not found', 404, error_details={'code': 'TASK_NOT_FOUND'}).to_response()
-    if not user.can_access_project(task.project):
+    if not user_can_edit_project(user, task.project):
         return ApiResponse.error('Permission denied', 403, error_details={'code': 'PERMISSION_DENIED'}).to_response()
 
     attempt = AgentTaskAttempt.query.filter_by(

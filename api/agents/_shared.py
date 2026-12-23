@@ -75,6 +75,14 @@ from models.agent import (
 )
 from ..base import ApiResponse, get_pagination_args, get_request_args, paginate_query, validate_json_request
 from ..sse import notify_sse
+from services.project_access import (
+    accessible_user_project_ids,
+    agent_can_access_project,
+    agent_can_edit_project,
+    user_can_edit_project,
+    user_can_use_agent_in_shared_project,
+    user_can_view_project,
+)
 from . import agents_bp  # noqa: E402  (defined in __init__.py)
 
 # ── SSE helpers ──────────────────────────────────────────────────────
@@ -203,6 +211,43 @@ def get_owned_task_or_response(task_id, current_user):
     if not task:
         return None, ApiResponse.error("Task not found", 404).to_response()
     return task, None
+
+
+def get_project_task_or_response(task_id, current_user, require_edit=False):
+    """按项目角色取任务：owner 或活跃成员（编辑接口需 member+）。"""
+    task = db.session.get(Task, task_id)
+    if not task:
+        return None, ApiResponse.error("Task not found", 404).to_response()
+    allowed = (
+        user_can_edit_project(current_user, task.project)
+        if require_edit
+        else user_can_view_project(current_user, task.project)
+    )
+    if not allowed:
+        return None, ApiResponse.error("Task not found or access denied", 404).to_response()
+    return task, None
+
+
+def get_user_agent_or_response(agent_id, current_user):
+    """用户可操作的 Agent：本人 owner/creator，或在共享项目中获授权的 Agent。"""
+    agent = db.session.get(Agent, agent_id)
+    if not agent:
+        return None, ApiResponse.error("Agent not found", 404).to_response()
+    is_mine = agent.owner_id == current_user.id or agent.creator_user_id == current_user.id
+    if not is_mine and not user_can_use_agent_in_shared_project(current_user, agent):
+        return None, ApiResponse.error("Agent not found", 404).to_response()
+    return agent, None
+
+
+def get_project_agent_or_response(agent_id, current_user, project, require_edit=True):
+    """项目协作语境下的 Agent：须对项目有访问/编辑授权（含协作成员名下 Agent）。"""
+    agent = db.session.get(Agent, agent_id)
+    if not agent:
+        return None, ApiResponse.error("Agent not found", 404).to_response()
+    checker = agent_can_edit_project if require_edit else agent_can_access_project
+    if project is None or not checker(agent, project):
+        return None, ApiResponse.error("Agent not found or access denied", 404).to_response()
+    return agent, None
 
 
 def serialize_claim_response(agent, assignment, run):
@@ -720,8 +765,11 @@ def find_active_assignment(task_id, for_update=False):
 
 
 def find_claimable_task(current_user, agent=None, project_id=None, match_capabilities=True):
-    query = Task.query.join(Project).filter(
-        Project.owner_id == current_user.id,
+    project_ids = accessible_user_project_ids(current_user)
+    if project_id:
+        project_ids = project_ids & {int(project_id)} if isinstance(project_id, int) else project_ids
+    query = Task.query.filter(
+        Task.project_id.in_(list(project_ids)),
         Task.status.in_([TaskStatus.TODO, TaskStatus.IN_PROGRESS, TaskStatus.REVIEW]),
     )
 
@@ -729,6 +777,8 @@ def find_claimable_task(current_user, agent=None, project_id=None, match_capabil
         query = query.filter(Task.project_id == project_id)
 
     candidates = query.order_by(Task.priority.desc(), Task.created_at.asc()).limit(50).all()
+    if agent is not None:
+        candidates = [t for t in candidates if agent_can_edit_project(agent, t.project)]
 
     # If agent is authorized for cross-project work, also search those projects
     cross_project_tasks = []

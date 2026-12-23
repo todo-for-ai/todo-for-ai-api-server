@@ -16,13 +16,14 @@ from models import db, Task
 from api.base import ApiResponse
 from api.agent_common import agent_session_required, write_agent_audit
 from services.task_budget_service import get_task_budget_status, record_budget_report
+from services.project_access import agent_can_access_project, agent_can_edit_project
 
 from . import tasks_bp
 
 
 def _task_in_agent_workspace(task, agent):
-    project = task.project
-    return project is not None and project.organization_id == agent.workspace_id
+    """兼容旧测试/调用：Agent 是否可访问任务所属项目。"""
+    return agent_can_access_project(agent, task.project)
 
 
 @tasks_bp.route('/agent/<int:task_id>/budget', methods=['GET'])
@@ -33,7 +34,7 @@ def get_agent_task_budget(task_id):
     task = db.session.get(Task, task_id)
     if not task:
         return ApiResponse.not_found('Task not found').to_response()
-    if not _task_in_agent_workspace(task, agent):
+    if not agent_can_access_project(agent, task.project):
         return ApiResponse.forbidden('Task not in this agent workspace').to_response()
 
     from services.task_budget_service import _hard_enforcement_default
@@ -50,7 +51,7 @@ def report_task_budget(task_id):
     task = db.session.get(Task, task_id)
     if not task:
         return ApiResponse.not_found('Task not found').to_response()
-    if not _task_in_agent_workspace(task, agent):
+    if not agent_can_edit_project(agent, task.project):
         return ApiResponse.forbidden('Task not in this agent workspace').to_response()
 
     data = request.get_json(silent=True) or {}

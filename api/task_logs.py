@@ -8,6 +8,12 @@ from core.auth import unified_auth_required, get_current_user
 from .base import ApiResponse, validate_json_request, get_request_args
 from .agent_common import agent_session_required
 from api.organizations.events import record_organization_event
+from services.project_access import (
+    agent_can_access_project,
+    agent_can_edit_project,
+    user_can_edit_project,
+    user_can_view_project,
+)
 
 
 task_logs_bp = Blueprint('task_logs', __name__)
@@ -20,12 +26,6 @@ def _get_task_or_error(task_id):
     return task, None
 
 
-def _agent_allowed_project_ids(agent):
-    if not agent.allowed_project_ids:
-        return None
-    return {int(pid) for pid in agent.allowed_project_ids if str(pid).isdigit()}
-
-
 @task_logs_bp.route('/tasks/<int:task_id>/logs', methods=['GET'])
 @unified_auth_required
 def list_task_logs(task_id):
@@ -34,7 +34,7 @@ def list_task_logs(task_id):
     if err:
         return err
 
-    if not current_user.can_access_project(task.project):
+    if not user_can_view_project(current_user, task.project):
         return ApiResponse.forbidden('Access denied').to_response()
 
     args = get_request_args()
@@ -68,7 +68,7 @@ def append_task_log_by_user(task_id):
     if err:
         return err
 
-    if not current_user.can_access_project(task.project):
+    if not user_can_edit_project(current_user, task.project):
         return ApiResponse.forbidden('Access denied').to_response()
 
     data = validate_json_request(required_fields=['content'], optional_fields=['content_type'])
@@ -122,8 +122,7 @@ def list_task_logs_by_agent(task_id):
     if err:
         return err
 
-    allowed_project_ids = _agent_allowed_project_ids(agent)
-    if allowed_project_ids and task.project_id not in allowed_project_ids:
+    if not agent_can_access_project(agent, task.project):
         return ApiResponse.forbidden('Access denied').to_response()
 
     rows = TaskLog.query.filter(TaskLog.task_id == task_id).order_by(TaskLog.created_at.desc()).limit(200).all()
@@ -138,8 +137,7 @@ def append_task_log_by_agent(task_id):
     if err:
         return err
 
-    allowed_project_ids = _agent_allowed_project_ids(agent)
-    if allowed_project_ids and task.project_id not in allowed_project_ids:
+    if not agent_can_edit_project(agent, task.project):
         return ApiResponse.forbidden('Access denied').to_response()
 
     data = validate_json_request(required_fields=['content'], optional_fields=['content_type'])
@@ -197,7 +195,6 @@ def append_task_logs_batch_by_agent():
     if not isinstance(logs, list):
         return ApiResponse.error('logs must be array', 400).to_response()
 
-    allowed_project_ids = _agent_allowed_project_ids(agent)
     uploaded = 0
     skipped = 0
 
@@ -222,7 +219,7 @@ def append_task_logs_batch_by_agent():
             skipped += 1
             continue
 
-        if allowed_project_ids and task.project_id not in allowed_project_ids:
+        if not agent_can_edit_project(agent, task.project):
             skipped += 1
             continue
 

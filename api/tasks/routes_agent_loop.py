@@ -29,6 +29,7 @@ from core.cache_invalidation import invalidate_user_caches
 
 from . import tasks_bp
 from .task_work_routing import validate_dod_payload  # noqa: F401  (re-export used by docs/tests)
+from services.project_access import user_can_edit_project, user_can_view_project
 
 VALID_FEEDBACK_STATUSES = ('in_progress', 'review', 'done', 'cancelled')
 BUDGET_ACK_INTERACTION = 'budget_overrun_ack'
@@ -46,13 +47,9 @@ def _accessible_project_ids(user_id):
 
 
 def _can_access_task(user, task):
-    """创建者、拥有者、人类指派对象，或可访问项目（owner/活跃成员）。"""
-    if task.creator_id == user.id or task.owner_id == user.id:
-        return True
-    if _assignee_matches_user(task.assignees, user.id):
-        return True
+    """以项目成员身份为唯一读权限来源（owner 或活跃成员）。"""
     project = db.session.get(Project, task.project_id) if task.project_id else None
-    return bool(project and user.can_access_project(project))
+    return bool(project and user_can_view_project(user, project))
 
 
 def _get_task_for_user(task_id):
@@ -67,11 +64,15 @@ def _get_task_for_user(task_id):
 
 
 def _can_edit_project(user, project):
-    if not project:
-        return False
-    if project.owner_id == user.id:
-        return True
-    return ProjectMember.can(project.id, user.id, 'edit')
+    return user_can_edit_project(user, project)
+
+
+def _require_task_editor(task):
+    if not user_can_edit_project(g.current_user, task.project):
+        return ApiResponse.forbidden(
+            'Access denied: project editor required',
+            error_details={'code': 'PERMISSION_DENIED'}).to_response()
+    return None
 
 
 def _task_status_value(task):
@@ -87,13 +88,8 @@ def _status_members(status_values):
 
 
 def _accessible_tasks_scope(user_id):
-    """外部 Agent 可见范围：自己创建/拥有/可访问项目里的/指派给自己的任务。"""
-    return or_(
-        Task.creator_id == user_id,
-        Task.owner_id == user_id,
-        Task.project_id.in_(_accessible_project_ids(user_id)),
-        Task.assignees.like(f'%"id": {user_id}%'),
-    )
+    """外部 Agent 可见范围：可访问项目（拥有或活跃成员）里的任务。"""
+    return Task.project_id.in_(_accessible_project_ids(user_id))
 
 
 def _assignee_matches_user(assignees, user_id):
@@ -133,15 +129,12 @@ def _collect_accessible_tasks(user_id, *, status_filter, project_id, limit, keyw
             Task.title.like(f'%{keyword}%') | Task.content.like(f'%{keyword}%'))
     rows = query.order_by(Task.updated_at.desc()).limit(limit * 2).all()
 
+    user = db.session.get(User, user_id)
     tasks_data = []
     for task in rows:
-        if task.creator_id != user_id \
-                and task.owner_id != user_id \
-                and not _assignee_matches_user(task.assignees, user_id):
-            project = db.session.get(Project, task.project_id) if task.project_id else None
-            user = db.session.get(User, user_id)
-            if not (project and user and user.can_access_project(project)):
-                continue
+        project = db.session.get(Project, task.project_id) if task.project_id else None
+        if not (project and user and user_can_view_project(user, project)):
+            continue
         task_dict = task.to_dict()
         project = db.session.get(Project, task.project_id) if task.project_id else None
         task_dict['project_name'] = project.name if project else None
@@ -211,12 +204,11 @@ def submit_task_feedback(task_id):
     task, error = _get_task_for_user(task_id)
     if error:
         return error
+    denied = _require_task_editor(task)
+    if denied:
+        return denied
     user = g.current_user
     project = db.session.get(Project, task.project_id) if task.project_id else None
-    if task.creator_id != user.id and not _can_edit_project(user, project):
-        return ApiResponse.forbidden(
-            'Access denied: task creator or project editor required',
-            error_details={'code': 'PERMISSION_DENIED'}).to_response()
     data = request.get_json(silent=True) or {}
     feedback_content = (str(data.get('feedback_content') or '')).strip()
     status = data.get('status')
@@ -269,6 +261,9 @@ def report_task_progress(task_id):
     task, error = _get_task_for_user(task_id)
     if error:
         return error
+    denied = _require_task_editor(task)
+    if denied:
+        return denied
     data = request.get_json(silent=True) or {}
     content = str(data.get('content') or '').strip()
     if not content:
@@ -313,6 +308,9 @@ def report_task_budget_rest(task_id):
     task, error = _get_task_for_user(task_id)
     if error:
         return error
+    denied = _require_task_editor(task)
+    if denied:
+        return denied
     data = request.get_json(silent=True) or {}
     try:
         tokens_used = int(data.get('tokens_used') or 0)
@@ -357,6 +355,9 @@ def ack_task_overrun_rest(task_id):
     task, error = _get_task_for_user(task_id)
     if error:
         return error
+    denied = _require_task_editor(task)
+    if denied:
+        return denied
     data = request.get_json(silent=True) or {}
     note = data.get('note')
 
@@ -410,6 +411,9 @@ def request_task_approval(task_id):
     task, error = _get_task_for_user(task_id)
     if error:
         return error
+    denied = _require_task_editor(task)
+    if denied:
+        return denied
     data = request.get_json(silent=True) or {}
     question = str(data.get('question') or '').strip()
     interaction_type = str(data.get('interaction_type') or 'human_approval').strip()[:64] or 'human_approval'

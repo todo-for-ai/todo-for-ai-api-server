@@ -5,6 +5,7 @@ from flask import request
 from models import db, Task, TaskStatus, TaskLog, TaskLogActorType
 from api.base import ApiResponse, paginate_query
 from core.auth import unified_auth_required, get_current_user
+from services.project_access import user_can_edit_project
 
 from . import tasks_bp
 
@@ -22,15 +23,19 @@ def list_pending_reviews(workspace_id):
     page = request.args.get('page', 1, type=int)
     per_page = request.args.get('per_page', 20, type=int)
 
-    project_ids = (
-        db.session.query(Project.id)
-        .filter(Project.organization_id == workspace_id)
-        .subquery()
-    )
+    user = get_current_user()
+    candidate_ids = [
+        row[0] for row in
+        db.session.query(Project.id).filter(Project.organization_id == workspace_id).all()
+    ]
+    visible_ids = [
+        pid for pid in candidate_ids
+        if user_can_edit_project(user, pid)
+    ]
 
     query = (
         Task.query
-        .filter(Task.project_id.in_(db.session.query(project_ids.c.id)))
+        .filter(Task.project_id.in_(visible_ids))
         .filter(Task.status == TaskStatus.REVIEW)
         .order_by(Task.updated_at.desc())
     )
@@ -58,10 +63,14 @@ def submit_review(task_id):
     if not task:
         return ApiResponse.error('Task not found', 404).to_response()
 
+    user = get_current_user()
+    if not user_can_edit_project(user, task.project):
+        return ApiResponse.error(
+            'Permission denied', 403, error_details={'code': 'PERMISSION_DENIED'}
+        ).to_response()
+
     if task.status != TaskStatus.REVIEW:
         return ApiResponse.error('Task is not in REVIEW status', 400).to_response()
-
-    user = get_current_user()
     comment = data.get('comment', '')
 
     if decision == 'approve':

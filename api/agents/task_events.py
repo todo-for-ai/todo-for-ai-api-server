@@ -18,8 +18,8 @@ from ._shared import (
     get_request_args,
     paginate_query,
     validate_json_request,
-    get_owned_agent_or_response,
-    get_owned_task_or_response,
+    get_project_agent_or_response,
+    get_project_task_or_response,
     record_task_event,
     expire_stale_assignments_for_task,
     flush_sse_notifications,
@@ -34,7 +34,7 @@ def list_task_events(task_id):
     """List collaboration events for a task."""
     try:
         current_user = get_current_user()
-        task, response = get_owned_task_or_response(task_id, current_user)
+        task, response = get_project_task_or_response(task_id, current_user, require_edit=False)
         if response:
             return response
 
@@ -82,7 +82,7 @@ def post_task_event(task_id):
     """
     try:
         current_user = get_current_user()
-        task, response = get_owned_task_or_response(task_id, current_user)
+        task, response = get_project_task_or_response(task_id, current_user, require_edit=True)
         if response:
             return response
 
@@ -119,7 +119,9 @@ def post_task_event(task_id):
         actor_agent = None
         agent_id = data.get("agent_id")
         if agent_id is not None:
-            actor_agent, response = get_owned_agent_or_response(agent_id, current_user)
+            actor_agent, response = get_project_agent_or_response(
+                agent_id, current_user, task.project, require_edit=True
+            )
             if response:
                 return response
 
@@ -128,7 +130,9 @@ def post_task_event(task_id):
         target_agent = None
         to_agent_id = data.get("to_agent_id")
         if to_agent_id is not None:
-            target_agent, response = get_owned_agent_or_response(to_agent_id, current_user)
+            target_agent, response = get_project_agent_or_response(
+                to_agent_id, current_user, task.project, require_edit=True
+            )
             if response:
                 return response
 

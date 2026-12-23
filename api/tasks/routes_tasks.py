@@ -36,6 +36,10 @@ from .task_work_routing import (  # noqa: E402
 )
 from api.organizations.events import record_organization_event
 from api.user_websocket import notify_task_graph_changed
+from services.project_access import (
+    user_can_edit_project,
+    validate_project_participants,
+)
 
 from . import tasks_bp
 from .shared import (
@@ -230,8 +234,7 @@ def create_task():
             return ApiResponse.error("Project not found", 404, error_details={"code": "PROJECT_NOT_FOUND"}).to_response()
 
         # 验证用户是否有权限在该项目中创建任务（owner 或具编辑权限的活跃成员）
-        from models import ProjectMember
-        if project.owner_id != current_user.id and not ProjectMember.can(project.id, current_user.id, 'edit'):
+        if not user_can_edit_project(current_user, project):
             return ApiResponse.error("Permission denied", 403, error_details={"code": "PERMISSION_DENIED"}).to_response()
         
         # 处理日期字段
@@ -293,6 +296,14 @@ def create_task():
                            for a in normalized_assignees):
                     normalized_assignees.append(candidate)
         normalized_mentions = _normalize_participants(data.get('mentions'))
+        participant_error = validate_project_participants(
+            project, normalized_assignees + normalized_mentions
+        )
+        if participant_error:
+            return ApiResponse.error(
+                participant_error, 400,
+                error_details={"code": "INVALID_PARTICIPANT"},
+            ).to_response()
         _ensure_labels_for_tags(current_user, project.id, normalized_tags)
 
         # 创建任务
@@ -491,8 +502,8 @@ def update_task(task_id):
         if not task:
             return ApiResponse.error("Task not found", 404, error_details={"code": "TASK_NOT_FOUND"}).to_response()
 
-        # 验证用户是否有权限更新该任务 - 只能更新自己项目的任务
-        if not current_user.can_access_project(task.project):
+        # 视图成员只读；更新任务需要项目编辑权限（owner/member 及以上）
+        if not user_can_edit_project(current_user, task.project):
             return ApiResponse.error("Permission denied", 403, error_details={"code": "PERMISSION_DENIED"}).to_response()
         
         # 验证请求数据
@@ -610,17 +621,31 @@ def update_task(task_id):
                 changes.append(('tags', task.tags, normalized_tags))
                 task.tags = normalized_tags
 
-        if 'assignees' in data:
-            normalized_assignees = _normalize_participants(data.get('assignees'))
-            if task.assignees != normalized_assignees:
-                changes.append(('assignees', task.assignees, normalized_assignees))
-                task.assignees = normalized_assignees
+        if 'assignees' in data or 'mentions' in data:
+            candidate_assignees = (
+                _normalize_participants(data.get('assignees'))
+                if 'assignees' in data else list(task.assignees or [])
+            )
+            candidate_mentions = (
+                _normalize_participants(data.get('mentions'))
+                if 'mentions' in data else list(task.mentions or [])
+            )
+            participant_error = validate_project_participants(
+                task.project, candidate_assignees + candidate_mentions
+            )
+            if participant_error:
+                return ApiResponse.error(
+                    participant_error, 400,
+                    error_details={"code": "INVALID_PARTICIPANT"},
+                ).to_response()
 
-        if 'mentions' in data:
-            normalized_mentions = _normalize_participants(data.get('mentions'))
-            if task.mentions != normalized_mentions:
-                changes.append(('mentions', task.mentions, normalized_mentions))
-                task.mentions = normalized_mentions
+            if 'assignees' in data and task.assignees != candidate_assignees:
+                changes.append(('assignees', task.assignees, candidate_assignees))
+                task.assignees = candidate_assignees
+
+            if 'mentions' in data and task.mentions != candidate_mentions:
+                changes.append(('mentions', task.mentions, candidate_mentions))
+                task.mentions = candidate_mentions
 
         # 更新项目最后活动时间
         if changes:  # 只有在有实际更改时才更新项目活跃时间
@@ -813,8 +838,8 @@ def delete_task(task_id):
         if not task:
             return ApiResponse.error("Task not found", 404, error_details={"code": "TASK_NOT_FOUND"}).to_response()
 
-        # 与list权限一致 所有用户（包括管理员）只能删除自己项目中的任务
-        if not current_user.can_access_project(task.project):
+        # 删除任务需要项目编辑权限（只读 Viewer 不可删除）
+        if not user_can_edit_project(current_user, task.project):
             return ApiResponse.error("Access denied", 403, error_details={"code": "PERMISSION_DENIED"}).to_response()
         
         # 记录删除历史
