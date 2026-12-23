@@ -206,22 +206,48 @@ def api_docs():
                     "url": "/todo-for-ai/api/v1/tokens/{id}",
                     "description": "Deactivate token (requires authentication)"
                 }
+            }
+        },
+        "agent_loop": {
+            "tasks_mine": {
+                "method": "GET",
+                "url": "/todo-for-ai/api/v1/tasks/mine",
+                "description": "List tasks accessible to the caller, with optional status_filter/project_id/limit"
             },
-            "mcp": {
-                "tools": {
-                    "method": "GET",
-                    "url": "/todo-for-ai/api/v1/mcp/tools",
-                    "description": "List available MCP tools"
-                },
-                "call": {
-                    "method": "POST",
-                    "url": "/todo-for-ai/api/v1/mcp/call",
-                    "description": "Call an MCP tool",
-                    "body": {
-                        "name": "Tool name (required)",
-                        "arguments": "Tool arguments object"
-                    }
-                }
+            "tasks_search": {
+                "method": "GET",
+                "url": "/todo-for-ai/api/v1/tasks/search",
+                "description": "Search tasks by keyword/project_id/status"
+            },
+            "task_feedback": {
+                "method": "POST",
+                "url": "/todo-for-ai/api/v1/tasks/{id}/feedback",
+                "description": "Submit task feedback and optionally update status"
+            },
+            "task_progress": {
+                "method": "POST",
+                "url": "/todo-for-ai/api/v1/tasks/{id}/progress",
+                "description": "Report task progress log entry"
+            },
+            "task_budget": {
+                "method": "GET",
+                "url": "/todo-for-ai/api/v1/tasks/{id}/budget",
+                "description": "Get task budget status"
+            },
+            "task_budget_report": {
+                "method": "POST",
+                "url": "/todo-for-ai/api/v1/tasks/{id}/budget-report",
+                "description": "Record budget usage report"
+            },
+            "task_budget_ack_overrun": {
+                "method": "POST",
+                "url": "/todo-for-ai/api/v1/tasks/{id}/budget/ack-overrun",
+                "description": "Acknowledge budget overrun"
+            },
+            "task_approval_request": {
+                "method": "POST",
+                "url": "/todo-for-ai/api/v1/tasks/{id}/approval-request",
+                "description": "Request human approval for a task"
             }
         },
         "response_format": {

@@ -1,0 +1,624 @@
+openapi: 3.0.3
+info:
+  title: Todo for AI API
+  version: 1.0.0
+  description: |
+    Todo for AI 后端 REST API 契约（单一事实来源）。
+    组织架构约束：所有业务规则只在本仓库/领域库实现；HTTP 唯一入口为本服务的 REST API；
+    每个契约只有单一所有者本仓库。MCP 的唯一对外入口在 todo-for-ai-mcp（通过本 REST API 调用）。
+servers:
+  - url: /todo-for-ai/api/v1
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT or API Token
+  schemas:
+    ApiResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: integer
+        message:
+          type: string
+        data:
+          nullable: true
+        timestamp:
+          type: string
+          format: date-time
+    Task:
+      type: object
+      properties:
+        id:
+          type: integer
+        project_id:
+          type: integer
+        title:
+          type: string
+        content:
+          type: string
+        status:
+          type: string
+          enum: [todo, in_progress, review, done, cancelled, blocked]
+        priority:
+          type: string
+          enum: [low, medium, high, urgent]
+        assignees:
+          type: array
+          items:
+            type: object
+        token_budget:
+          type: integer
+          nullable: true
+        time_budget_seconds:
+          type: integer
+          nullable: true
+        budget_status:
+          type: object
+        project_name:
+          type: string
+          nullable: true
+  responses:
+    BadRequest:
+      description: 参数校验失败
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiResponse'
+    Unauthorized:
+      description: 未认证或凭据无效
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiResponse'
+    Forbidden:
+      description: 无权访问
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiResponse'
+    NotFound:
+      description: 资源不存在
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiResponse'
+paths:
+  /auth/login:
+    post:
+      summary: 用户登录获取 JWT
+      security: []
+      responses:
+        '200':
+          description: 登录成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /auth/refresh:
+    post:
+      summary: 刷新访问令牌
+      responses:
+        '200':
+          description: 刷新成功
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /auth/me:
+    get:
+      summary: 获取当前用户信息
+      responses:
+        '200':
+          description: 当前用户
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    put:
+      summary: 更新当前用户信息
+      responses:
+        '200':
+          description: 更新成功
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /auth/verify:
+    post:
+      summary: 校验访问令牌
+      security: []
+      responses:
+        '200':
+          description: 校验结果
+  /tokens:
+    get:
+      summary: 列出 API Token（脱敏）
+      responses:
+        '200':
+          description: Token 列表
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      summary: 创建 API Token
+      responses:
+        '200':
+          description: 创建成功（原始 token 仅返回一次）
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /tokens/verify:
+    post:
+      summary: 校验 API Token
+      security: []
+      responses:
+        '200':
+          description: 校验结果
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /tokens/{token_id}:
+    parameters:
+      - name: token_id
+        in: path
+        required: true
+        schema:
+          type: integer
+    get:
+      summary: 获取 Token 详情
+      responses:
+        '200':
+          description: Token 详情
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      summary: 更新 Token
+      responses:
+        '200':
+          description: 更新成功
+    delete:
+      summary: 停用 Token
+      responses:
+        '200':
+          description: 停用成功
+  /projects:
+    get:
+      summary: 列出项目
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+        - name: per_page
+          in: query
+          schema:
+            type: integer
+        - name: search
+          in: query
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            type: string
+        - name: archived
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 项目分页列表
+    post:
+      summary: 创建项目
+      responses:
+        '200':
+          description: 创建成功
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /projects/{project_id}:
+    parameters:
+      - name: project_id
+        in: path
+        required: true
+        schema:
+          type: integer
+    get:
+      summary: 获取项目详情
+      responses:
+        '200':
+          description: 项目详情
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      summary: 更新项目
+      responses:
+        '200':
+          description: 更新成功
+    delete:
+      summary: 删除项目
+      responses:
+        '200':
+          description: 删除成功
+  /projects/{project_id}/members:
+    parameters:
+      - name: project_id
+        in: path
+        required: true
+        schema:
+          type: integer
+    get:
+      summary: 列出项目成员
+      responses:
+        '200':
+          description: 成员列表
+  /projects/{project_id}/members/invite:
+    parameters:
+      - name: project_id
+        in: path
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: 邀请项目成员
+      responses:
+        '200':
+          description: 邀请成功
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /tasks:
+    get:
+      summary: 列出任务（支持 project_id/status/assignee/keyword 等过滤）
+      parameters:
+        - name: project_id
+          in: query
+          schema:
+            type: integer
+        - name: status
+          in: query
+          schema:
+            type: string
+        - name: per_page
+          in: query
+          schema:
+            type: integer
+        - name: page
+          in: query
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: 任务分页列表
+    post:
+      summary: 创建任务
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title, project_id]
+              properties:
+                title:
+                  type: string
+                content:
+                  type: string
+                project_id:
+                  type: integer
+                status:
+                  type: string
+                  enum: [todo, in_progress, review, done, cancelled, blocked]
+                priority:
+                  type: string
+                  enum: [low, medium, high, urgent]
+                assignees:
+                  type: array
+                  items:
+                    type: object
+                assignee:
+                  type: string
+                  description: 兼容旧 MCP 入参：用户名或邮箱，解析为 human assignee
+                ai_identifier:
+                  type: string
+                token_budget:
+                  type: integer
+                time_budget_seconds:
+                  type: integer
+                budget_policy:
+                  type: object
+                related_files:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /tasks/mine:
+    get:
+      summary: 列出当前调用者可见任务（MCP list_my_tasks 的 REST 契约）
+      parameters:
+        - name: status_filter
+          in: query
+          description: 逗号分隔状态列表，默认 todo,in_progress,review
+          schema:
+            type: string
+        - name: project_id
+          in: query
+          schema:
+            type: integer
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        '200':
+          description: '{total_tasks, status_filter, tasks}'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /tasks/search:
+    get:
+      summary: 按关键词搜索当前调用者可见任务（MCP search_tasks 的 REST 契约）
+      parameters:
+        - name: keyword
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: project_id
+          in: query
+          schema:
+            type: integer
+        - name: status
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        '200':
+          description: '{keyword, total_tasks, tasks}'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /tasks/{task_id}:
+    parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: integer
+    get:
+      summary: 获取任务详情
+      responses:
+        '200':
+          description: 任务详情
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      summary: 更新任务
+      responses:
+        '200':
+          description: 更新成功
+        '400':
+          $ref: '#/components/responses/BadRequest'
+    delete:
+      summary: 删除任务
+      responses:
+        '200':
+          description: 删除成功
+  /tasks/{task_id}/feedback:
+    parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: 提交任务反馈并更新状态
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [feedback_content, status]
+              properties:
+                feedback_content:
+                  type: string
+                status:
+                  type: string
+                  enum: [in_progress, review, done, cancelled]
+                project_name:
+                  type: string
+                ai_identifier:
+                  type: string
+      responses:
+        '200':
+          description: 反馈已提交
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /tasks/{task_id}/progress:
+    parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: 追加任务进度日志
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties:
+                content:
+                  type: string
+                content_type:
+                  type: string
+                  default: text/markdown
+      responses:
+        '200':
+          description: 进度已记录
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /tasks/{task_id}/evidence:
+    parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: integer
+    get:
+      summary: 查询任务 DoD 与验证证据
+      responses:
+        '200':
+          description: '{task_id, task_status, dod, evidence}'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /tasks/{task_id}/budget:
+    parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: integer
+    get:
+      summary: 获取任务预算状态
+      responses:
+        '200':
+          description: 预算状态（含 task_id、overrun、limits、used）
+  /tasks/{task_id}/budget-report:
+    parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: 回报任务预算用量并累计
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                tokens_used:
+                  type: integer
+                  minimum: 0
+                seconds_used:
+                  type: integer
+                  minimum: 0
+                turns_used:
+                  type: integer
+                  minimum: 0
+                cost_usd:
+                  type: number
+                  minimum: 0
+                note:
+                  type: string
+      responses:
+        '200':
+          description: 预算用量已记录
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /tasks/{task_id}/budget/ack-overrun:
+    parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: 确认任务预算超支
+      responses:
+        '200':
+          description: '{task_id, acknowledged, budget}'
+  /tasks/{task_id}/approval-request:
+    parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: 为任务发起人工审批请求
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                question:
+                  type: string
+                interaction_type:
+                  type: string
+                  default: human_approval
+                sensitivity_level:
+                  type: string
+                  enum: [low, medium, high, critical]
+                options:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: 审批请求已入队
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /agent/auth/introspect:
+    post:
+      summary: Agent Key 换取运行时会话令牌
+      security: []
+      responses:
+        '200':
+          description: '{access_token, ...}'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /agent/tasks/pull:
+    post:
+      summary: Agent 拉取待执行任务并领取租约
+      responses:
+        '200':
+          description: 拉取结果
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /agent/tasks/{task_id}/commit:
+    parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: Agent 提交任务执行结果
+      responses:
+        '200':
+          description: 提交成功
+        '409':
+          description: 预算/DoD 门禁拒绝
