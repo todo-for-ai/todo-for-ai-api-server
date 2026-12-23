@@ -21,12 +21,12 @@ RUN apt-get update && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# 复制依赖文件与 vendored 的 personal-agent wheel
-# （personal-agent 远端尚未推送，requirements 用仓库内 wheel，构建自包含）
+# 复制依赖文件与 vendored 的 personal-assistant-backend（包 personal_agent）wheel
+# （requirements 用仓库内 wheel，构建自包含）
 COPY requirements.txt .
 COPY vendor/ ./vendor/
 
-# 安装 Python 依赖（含独立包 personal-agent；本地可用 .dockerignore 外置源码）
+# 安装 Python 依赖（含独立包 personal-agent / import personal_agent；本地可用 .dockerignore 外置源码）
 # 国内镜像偶发断流（ProtocolError/RemoteDisconnected），失败自动重试整轮。
 RUN set -eux; \
     ok=0; \
