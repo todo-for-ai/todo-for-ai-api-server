@@ -22,7 +22,11 @@ from models import (
 from ..base import ApiResponse, paginate_query, paginate_query_fast, validate_json_request, get_request_args
 from core.auth import unified_auth_required, get_current_user
 from ..agent_trigger_engine import emit_task_event
-from ..notification_service import create_task_notifications, enqueue_pending_deliveries_for_events
+from ..notification_service import (
+    create_task_notifications,
+    enqueue_pending_deliveries_for_events,
+    push_in_app_notifications,
+)
 from .task_work_routing import (  # noqa: E402
     TASK_ROUTING_OPTIONAL_FIELDS,
     apply_routing_fields_on_create,
@@ -303,6 +307,7 @@ def create_task():
         project.last_activity_at = datetime.utcnow()
 
         queued_notification_event_ids = []
+        created_in_app_notifications = []
 
         created_event_id = emit_task_event(
             task,
@@ -316,7 +321,7 @@ def create_task():
             actor=current_user.email,
         )
 
-        create_task_notifications(
+        created_in_app_notifications.extend(create_task_notifications(
             task,
             'created',
             actor_user=current_user,
@@ -327,7 +332,7 @@ def create_task():
                 'tags': task.tags or [],
             },
             event_id=created_event_id,
-        )
+        ) or [])
         if created_event_id:
             queued_notification_event_ids.append(created_event_id)
 
@@ -340,14 +345,14 @@ def create_task():
                 },
                 actor=current_user.email,
             )
-            create_task_notifications(
+            created_in_app_notifications.extend(create_task_notifications(
                 task,
                 'assigned',
                 actor_user=current_user,
                 payload={'assignees': normalized_assignees},
                 event_id=assigned_event_id,
                 previous_assignees=[],
-            )
+            ) or [])
             if assigned_event_id:
                 queued_notification_event_ids.append(assigned_event_id)
 
@@ -360,14 +365,14 @@ def create_task():
                 },
                 actor=current_user.email,
             )
-            create_task_notifications(
+            created_in_app_notifications.extend(create_task_notifications(
                 task,
                 'mentioned',
                 actor_user=current_user,
                 payload={'mentions': normalized_mentions},
                 event_id=mentioned_event_id,
                 previous_mentions=[],
-            )
+            ) or [])
             if mentioned_event_id:
                 queued_notification_event_ids.append(mentioned_event_id)
 
@@ -406,6 +411,7 @@ def create_task():
             AgentRuntimeController.auto_assign_task(task)
 
         enqueue_pending_deliveries_for_events(queued_notification_event_ids)
+        push_in_app_notifications(created_in_app_notifications)
         _invalidate_project_users(project.id)
 
         # 记录历史
@@ -507,6 +513,7 @@ def update_task(task_id):
         changes = []
         status_change = None  # 仅在下方 `if changes:` 内赋值，块外读取需默认值
         queued_notification_event_ids = []
+        created_in_app_notifications = []
         previous_assignees = list(task.assignees or [])
         previous_mentions = list(task.mentions or [])
         
@@ -622,7 +629,7 @@ def update_task(task_id):
                     actor=current_user.email,
                 )
                 if str(to_status_value or '').strip().lower() == TaskStatus.DONE.value:
-                    create_task_notifications(
+                    created_in_app_notifications.extend(create_task_notifications(
                         task,
                         'completed',
                         actor_user=current_user,
@@ -634,7 +641,7 @@ def update_task(task_id):
                         event_id=status_event_id,
                         previous_assignees=previous_assignees,
                         previous_mentions=previous_mentions,
-                    )
+                    ) or [])
                     if status_event_id:
                         queued_notification_event_ids.append(status_event_id)
             else:
@@ -657,14 +664,14 @@ def update_task(task_id):
                     },
                     actor=current_user.email,
                 )
-                create_task_notifications(
+                created_in_app_notifications.extend(create_task_notifications(
                     task,
                     'assigned',
                     actor_user=current_user,
                     payload={'assignees': task.assignees or []},
                     event_id=assigned_event_id,
                     previous_assignees=assignee_change[1] or [],
-                )
+                ) or [])
                 if assigned_event_id:
                     queued_notification_event_ids.append(assigned_event_id)
 
@@ -678,14 +685,14 @@ def update_task(task_id):
                     },
                     actor=current_user.email,
                 )
-                create_task_notifications(
+                created_in_app_notifications.extend(create_task_notifications(
                     task,
                     'mentioned',
                     actor_user=current_user,
                     payload={'mentions': task.mentions or []},
                     event_id=mentioned_event_id,
                     previous_mentions=mention_change[1] or [],
-                )
+                ) or [])
                 if mentioned_event_id:
                     queued_notification_event_ids.append(mentioned_event_id)
 
@@ -719,6 +726,7 @@ def update_task(task_id):
 
         db.session.commit()
         enqueue_pending_deliveries_for_events(queued_notification_event_ids)
+        push_in_app_notifications(created_in_app_notifications)
         _invalidate_project_users(task.project_id)
 
         # 任务图实时刷新：状态翻转改变 DAG 就绪态，通知项目房间（TaskGraphTab 订阅）

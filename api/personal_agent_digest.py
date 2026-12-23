@@ -94,20 +94,32 @@ def fire_due_reminders(now=None, *, limit: int = 100) -> int:
             if reminder.repeat == 'daily':
                 reminder.fire_at = reminder.fire_at + _td(days=1)
                 reminder.status = 'pending'
-            db.session.add(UserNotification(
-                user_id=reminder.user_id,
-                event_id=f'pa-reminder-{reminder.id}-{int(now.timestamp())}',
-                event_type='personal_agent_reminder',
-                category='agent',
-                title='个人助理提醒',
-                body=reminder.content,
-                level='info',
-                resource_type='personal_agent',
-                resource_id=reminder.id,
-                dedup_key=f'pa-reminder-{reminder.id}-{int(now.timestamp())}',
-                extra_payload={'reminder_id': reminder.id},
-            ))
+            from api.notification_service import (
+                is_in_app_notification_enabled,
+                push_in_app_notifications,
+            )
+            notification_row = None
+            if is_in_app_notification_enabled(reminder.user_id, 'personal_agent_reminder'):
+                dedup_key = f'pa-reminder-{reminder.id}-{int(now.timestamp())}'
+                notification_row = UserNotification.query.filter_by(dedup_key=dedup_key).first()
+                if notification_row is None:
+                    notification_row = UserNotification(
+                        user_id=reminder.user_id,
+                        event_id=dedup_key,
+                        event_type='personal_agent_reminder',
+                        category='agent',
+                        title='个人助理提醒',
+                        body=reminder.content,
+                        level='info',
+                        resource_type='personal_agent',
+                        resource_id=reminder.id,
+                        dedup_key=dedup_key,
+                        extra_payload={'reminder_id': reminder.id},
+                    )
+                    db.session.add(notification_row)
             db.session.commit()
+            if notification_row is not None:
+                push_in_app_notifications([notification_row])
             fired += 1
             try:
                 chat_host._notify_sse(owner, _ReminderReply(conv_row, body))
