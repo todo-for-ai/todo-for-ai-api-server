@@ -629,7 +629,7 @@ def list_client_session_events(session_key):
 @client_sessions_bp.route('/client-sessions/<session_key>/commands', methods=['POST'])
 @client_sessions_auth_required
 def create_client_session_command(session_key):
-    """平台用户向本地会话下发接管指令：message/interrupt/stop/resume/budget。"""
+    """平台用户向本地会话下发接管指令：message/interrupt/stop/resume/takeover/handback/budget。"""
     user_id = _current_user_id()
     session = _find_session(user_id, session_key)
     if session is None:
@@ -642,7 +642,7 @@ def create_client_session_command(session_key):
     kind = str(data.get('kind') or '').strip().lower()
     if kind not in _VALID_COMMAND_KINDS:
         return ApiResponse.error(
-            'kind must be one of message/interrupt/stop/resume/budget', code=400,
+            'kind must be one of message/interrupt/stop/resume/takeover/handback/budget', code=400,
         ).to_response()
     raw_payload = data.get('payload')
     if raw_payload is None:
@@ -679,15 +679,21 @@ def create_client_session_command(session_key):
             return ApiResponse.error(err, code=400).to_response()
         payload = _budget_command_payload(session)
         event_message = f"平台更新预算：{_budget_summary(payload)}"
-    elif kind in ('interrupt', 'stop', 'resume'):
+    elif kind in ('interrupt', 'stop', 'resume', 'takeover', 'handback'):
         reason = raw_payload.get('reason') or raw_payload.get('text')
         if reason:
             payload = {'reason': str(reason)[:500]}
+        if kind == 'takeover' and raw_payload.get('interrupt'):
+            payload['interrupt'] = True
         event_message = {
             'interrupt': '平台发送中断指令',
             'stop': '平台发送停止指令',
             'resume': '平台发送恢复指令',
+            'takeover': '平台发送人类接管指令',
+            'handback': '平台发送交还自动模式指令',
         }[kind]
+        if payload.get('interrupt'):
+            event_message += "（并中断当前轮次）"
         if payload.get('reason'):
             event_message = f"{event_message}：{payload['reason']}"
 

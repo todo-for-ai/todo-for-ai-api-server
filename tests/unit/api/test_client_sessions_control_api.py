@@ -195,6 +195,39 @@ def test_message_command_queue_consume_ack_and_event(client):
     assert [c["id"] for c in tail["items"]] == [second["id"]]
 
 
+def test_takeover_and_handback_commands_queue_with_events(client):
+    user = _user()
+    headers = _headers(user)
+    _register(client, headers, key="cc-control")
+
+    resp = client.post(f"{BASE}/cc-control/commands", headers=headers, json={
+        "kind": "takeover", "payload": {"reason": "人工排查", "interrupt": True},
+    })
+    assert resp.status_code == 200, resp.get_json()
+    data = resp.get_json()["data"]
+    assert data["command"]["kind"] == "takeover"
+    assert data["command"]["payload"] == {
+        "reason": "人工排查", "interrupt": True,
+    }
+    assert data["event"]["kind"] == "command"
+    assert "人类接管" in data["event"]["message"]
+    assert "人工排查" in data["event"]["message"]
+
+    resp = client.post(f"{BASE}/cc-control/commands", headers=headers, json={
+        "kind": "handback", "payload": {"reason": "继续自动运行"},
+    })
+    assert resp.status_code == 200, resp.get_json()
+    data = resp.get_json()["data"]
+    assert data["command"]["kind"] == "handback"
+    assert data["command"]["payload"] == {"reason": "继续自动运行"}
+    assert "交还自动模式" in data["event"]["message"]
+
+    consumed = client.get(
+        f"{BASE}/cc-control/commands?consume=1&after_id=0", headers=headers
+    ).get_json()["data"]
+    assert [c["kind"] for c in consumed["items"]] == ["takeover", "handback"]
+
+
 def test_budget_command_updates_limits_and_enqueues_snapshot(client):
     user = _user()
     headers = _headers(user)
