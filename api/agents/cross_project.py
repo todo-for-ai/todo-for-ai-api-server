@@ -196,7 +196,11 @@ def discover_cross_project_agents():
     args = get_request_args()
 
     # Get all projects the user has access to
-    user_projects = ProjectMember.query.filter_by(user_id=user.id).with_entities(
+    from models import ProjectMemberStatus
+    user_projects = ProjectMember.query.filter_by(
+        user_id=user.id,
+        status=ProjectMemberStatus.ACTIVE,
+    ).with_entities(
         ProjectMember.project_id
     ).all()
     owned_projects = Project.query.filter_by(owner_id=user.id).with_entities(
@@ -254,7 +258,11 @@ def find_capable_agents_cross_project():
         return ApiResponse.error("No valid capabilities provided").to_response()
 
     # Get accessible project IDs
-    user_projects = ProjectMember.query.filter_by(user_id=user.id).with_entities(
+    from models import ProjectMemberStatus
+    user_projects = ProjectMember.query.filter_by(
+        user_id=user.id,
+        status=ProjectMemberStatus.ACTIVE,
+    ).with_entities(
         ProjectMember.project_id
     ).all()
     owned_projects = Project.query.filter_by(owner_id=user.id).with_entities(

@@ -68,9 +68,39 @@ class ProjectMember(BaseModel):
 
     @classmethod
     def get_role(cls, project_id, user_id):
-        """Return the user's role in the project, or None if not a member."""
-        m = cls.query.filter_by(project_id=project_id, user_id=user_id).first()
-        return m.role if m else None
+        """Return the user's active role in the project, or None.
+
+        The project owner always has OWNER role even for legacy projects that
+        do not have an owner row in project_members. REMOVED/INVITED rows do
+        not grant any role.
+        """
+        from .project import Project
+
+        project = Project.query.filter_by(id=project_id).first()
+        if project and project.owner_id == user_id:
+            return ProjectMemberRole.OWNER
+        member = cls.query.filter_by(
+            project_id=project_id,
+            user_id=user_id,
+            status=ProjectMemberStatus.ACTIVE,
+        ).first()
+        return member.role if member and member.role else None
+
+    @classmethod
+    def role_rank(cls, role):
+        """角色权限等级：owner > admin > maintainer > member > viewer。"""
+        if isinstance(role, str):
+            try:
+                role = ProjectMemberRole(role)
+            except ValueError:
+                return -1
+        return {
+            ProjectMemberRole.OWNER: 4,
+            ProjectMemberRole.ADMIN: 3,
+            ProjectMemberRole.MAINTAINER: 2,
+            ProjectMemberRole.MEMBER: 1,
+            ProjectMemberRole.VIEWER: 0,
+        }.get(role, -1)
 
     @classmethod
     def can(cls, project_id, user_id, action):

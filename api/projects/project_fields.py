@@ -1,4 +1,4 @@
-"""项目扩展字段（技术栈 / CLAUDE.md / 多环境 URL / 飞书群）的校验与同步。"""
+"""项目扩展字段（技术栈 / 标签 / 默认分支 / CLAUDE.md / 多环境 URL / 飞书群）的校验与同步。"""
 
 from urllib.parse import urlparse
 
@@ -11,6 +11,9 @@ from models import (
 
 MAX_TECH_STACK_ITEMS = 50
 MAX_TECH_STACK_ITEM_LENGTH = 64
+MAX_TAGS_ITEMS = 50
+MAX_TAG_ITEM_LENGTH = 64
+MAX_DEFAULT_BRANCH_LENGTH = 100
 MAX_CLAUDE_MD_LENGTH = 200000
 MAX_PROJECT_URLS = 200
 MAX_URL_LENGTH = 1000
@@ -59,6 +62,50 @@ def normalize_tech_stack(value):
                 f'tech_stack supports at most {MAX_TECH_STACK_ITEMS} items'
             )
     return result
+
+
+def normalize_tags(value):
+    """规范化项目标签：去空、去重、限制长度。"""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError('tags must be an array of strings')
+    result = []
+    seen = set()
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError('tags must be an array of strings')
+        text = item.strip()
+        if not text:
+            continue
+        if len(text) > MAX_TAG_ITEM_LENGTH:
+            raise ValueError(
+                f'tags item is too long (max {MAX_TAG_ITEM_LENGTH} characters)'
+            )
+        if text not in seen:
+            seen.add(text)
+            result.append(text)
+        if len(result) > MAX_TAGS_ITEMS:
+            raise ValueError(f'tags supports at most {MAX_TAGS_ITEMS} items')
+    return result
+
+
+def normalize_default_branch(value):
+    """规范化 Git 默认分支名，空值回退 main。"""
+    if value is None:
+        return 'main'
+    if not isinstance(value, str):
+        raise ValueError('default_branch must be a string')
+    text = value.strip()
+    if not text:
+        return 'main'
+    if len(text) > MAX_DEFAULT_BRANCH_LENGTH:
+        raise ValueError(
+            f'default_branch is too long (max {MAX_DEFAULT_BRANCH_LENGTH} characters)'
+        )
+    if any(ch.isspace() for ch in text) or text.startswith('/') or text.endswith('/') or '..' in text:
+        raise ValueError(f'Invalid default_branch: {value}')
+    return text
 
 
 def normalize_claude_md(value):
@@ -286,6 +333,10 @@ def parse_profile_payload(data):
     try:
         if 'tech_stack' in data:
             updates['tech_stack'] = normalize_tech_stack(data.get('tech_stack'))
+        if 'tags' in data:
+            updates['tags'] = normalize_tags(data.get('tags'))
+        if 'default_branch' in data:
+            updates['default_branch'] = normalize_default_branch(data.get('default_branch'))
         if 'claude_md' in data:
             updates['claude_md'] = normalize_claude_md(data.get('claude_md'))
         if 'feishu_group_linked' in data:

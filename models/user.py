@@ -268,9 +268,9 @@ class User(BaseModel):
         return member.role.value if member and member.role else None
 
     def can_manage_project(self, project):
-        """是否可管理项目（owner/maintainer）"""
+        """是否可管理项目（owner/admin/maintainer）"""
         role = self.get_project_role(project)
-        return role in {'owner', 'maintainer'}
+        return role in {'owner', 'admin', 'maintainer'}
 
     def can_access_organization(self, organization):
         """检查是否可以访问组织（owner或组织成员）"""

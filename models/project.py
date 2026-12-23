@@ -41,6 +41,14 @@ class Project(BaseModel):
     production_url = Column(String(500), comment='生产环境链接（兼容字段，由 project_urls 同步）')
     project_context = Column(Text, comment='项目级别的上下文信息')
     tech_stack = Column(JSON, default=list, comment='技术栈倾向（JSON 标签列表，如 ["Python","React"]）')
+    tags = Column(JSON, default=list, comment='项目标签（JSON 标签列表）')
+    default_branch = Column(
+        String(100),
+        nullable=False,
+        default='main',
+        server_default='main',
+        comment='Git 默认分支',
+    )
     claude_md = Column(Text, comment='项目级 CLAUDE.md 配置内容（给 Agent/CLI 的仓库规范）')
     feishu_group_linked = Column(
         Boolean,
@@ -93,8 +101,13 @@ class Project(BaseModel):
         result = super().to_dict()
         result['status'] = self.status.value if self.status else None
         result['tech_stack'] = list(self.tech_stack or [])
+        result['tags'] = list(self.tags or [])
+        result['default_branch'] = self.default_branch or 'main'
         result['feishu_group_linked'] = bool(self.feishu_group_linked)
         result['urls'] = [item.to_dict() for item in self.urls]
+        result['member_count'] = self.get_member_count()
+        if self.owner:
+            result['owner'] = self.owner.to_public_dict()
 
         if include_stats:
             from sqlalchemy import func, case
@@ -128,6 +141,23 @@ class Project(BaseModel):
         
         return result
     
+    def get_member_count(self):
+        """项目活跃成员数（含所有者，按用户去重）。"""
+        from .project_member import ProjectMember, ProjectMemberStatus
+
+        if not self.id:
+            return 0 if not self.owner_id else 1
+        active_member_ids = {
+            row[0]
+            for row in db.session.query(ProjectMember.user_id).filter(
+                ProjectMember.project_id == self.id,
+                ProjectMember.status == ProjectMemberStatus.ACTIVE,
+            ).all()
+        }
+        if self.owner_id:
+            active_member_ids.add(self.owner_id)
+        return len(active_member_ids)
+
     @classmethod
     def get_active_projects(cls):
         """获取所有活跃项目"""

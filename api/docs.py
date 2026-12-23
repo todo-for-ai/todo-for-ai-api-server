@@ -55,6 +55,8 @@ def api_docs():
                         "production_url": "Production URL (legacy, synced with project_urls)",
                         "project_context": "Project-level context information",
                         "tech_stack": "Preferred tech stack tags (array of strings)",
+                        "tags": "Project tags (array of strings)",
+                        "default_branch": "Git default branch (default: main)",
                         "claude_md": "Project-level CLAUDE.md configuration content",
                         "urls": "Environment URLs array; same environment supports multiple entries (environment: local/dev/test/pre/prod/other, label, url, description, is_primary, sort_order)",
                         "feishu_group_linked": "Whether the project is linked to a Feishu group (boolean)",

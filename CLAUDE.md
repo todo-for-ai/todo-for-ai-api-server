@@ -4,7 +4,7 @@
 
 - **角色**：Todo for AI 后端 API（独立仓库 `todo-for-ai/todo-for-ai-api-server`，默认分支 `main`；在父仓库 `todo-for-ai` 中以子模块挂载）。
 - **技术栈**：Python（Flask 3 + Flask-SQLAlchemy + Flask-Migrate + Flask-JWT-Extended）、MySQL（PyMySQL）、Redis、MCP SDK、gunicorn/gevent。API 前缀 `/todo-for-ai/api/v1`，默认端口 `50110`。
-- **目录**：`api/`（路由蓝图）、`core/`、`models/`、`services/`、`migrations/`、`agent_system/`、`tests/unit/` 与 `tests/integration/`、`vendor/`（内置 `personal_agent-0.2.1`、`agent_clients-0.2.0` wheel）。
+- **目录**：`api/`（路由蓝图）、`core/`、`models/`、`services/`、`migrations/`、`agent_system/`、`tests/unit/` 与 `tests/integration/`、`vendor/`（内置 `personal_agent-0.2.1`、`agent_clients-0.3.0` wheel）。
 - **常用命令**：
   - 安装依赖：`python -m venv .venv && .venv/bin/pip install -r requirements.txt -r requirements-dev.txt`（仓库已有 `.venv`，pm2 脚本使用 `.venv/bin/gunicorn`）
   - 开发启动：`.venv/bin/python app.py`（端口 `50110`）
