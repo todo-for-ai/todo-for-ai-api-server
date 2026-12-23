@@ -517,26 +517,33 @@ class TestDashboardEndpoints:
         assert resp.status_code == 500
 
     def test_consecutive_days_cap(self, env, monkeypatch):
+        from sqlalchemy import column
         from api import dashboard as dash
 
-        class _AlwaysActive:
-            total_activity_count = 1
+        today = date.today()
+        rows = [[today - timedelta(days=i)] for i in range(365)]
 
         class _StubQuery:
-            def filter_by(self, **kw):
+            def filter(self, *args, **kwargs):
                 return self
 
-            def first(self):
-                return _AlwaysActive()
+            def with_entities(self, *args, **kwargs):
+                return self
+
+            def all(self):
+                return rows
 
         class _StubUserActivity:
             query = _StubQuery()
+            activity_date = column("activity_date")
+            user_id = column("user_id")
+            total_activity_count = column("total_activity_count")
 
         monkeypatch.setattr(dash, "UserActivity", _StubUserActivity)
         assert dash._get_consecutive_active_days(1) == 365
 
     def test_consecutive_days_direct_real_rows(self, env):
-        # 直调真实函数：今天+昨天活跃、前天断档 → 走 else-break 返回 2
+        # 直调真实函数：今天+昨天活跃、前天断档 → 返回 2
         from api.dashboard import _get_consecutive_active_days
         today = date.today()
         _mk_activity(env["user"], today, count=1)
@@ -544,21 +551,25 @@ class TestDashboardEndpoints:
         _mk_activity(env["user"], today - timedelta(days=3), count=1)
         db.session.commit()
         assert _get_consecutive_active_days(env["user"].id) == 2
-        # 完全无活动 → 首查即 else-break → 0
+        # 完全无活动 → 返回 0
         other = _uh("na")
         db.session.commit()
         assert _get_consecutive_active_days(other.id) == 0
 
     def test_consecutive_days_query_failure_returns_zero(self, env,
                                                          monkeypatch):
+        from sqlalchemy import column
         from api import dashboard as dash
 
         class _BoomQuery:
-            def filter_by(self, **kw):
+            def filter(self, *args, **kwargs):
                 raise RuntimeError("db down")
 
         class _StubUserActivity:
             query = _BoomQuery()
+            activity_date = column("activity_date")
+            user_id = column("user_id")
+            total_activity_count = column("total_activity_count")
 
         monkeypatch.setattr(dash, "UserActivity", _StubUserActivity)
         assert dash._get_consecutive_active_days(1) == 0
