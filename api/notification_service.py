@@ -90,6 +90,15 @@ NOTIFICATION_EVENT_CATALOG: List[Dict[str, object]] = [
         'supports_in_app': True,
         'supports_external': True,
     },
+    {
+        'event_type': 'personal_agent_reminder',
+        'title': '个人助理提醒',
+        'description': '你设置的个人助理提醒到点时触发',
+        'category': 'agent',
+        'default_level': 'info',
+        'supports_in_app': True,
+        'supports_external': False,
+    },
 ]
 
 SUPPORTED_NOTIFICATION_EVENT_TYPES = {item['event_type'] for item in NOTIFICATION_EVENT_CATALOG}
@@ -237,7 +246,7 @@ def create_task_notifications(task: Task,
 
     created_rows = []
     for user_id in recipient_user_ids:
-        if not _is_in_app_notification_enabled(user_id, event_name):
+        if not is_in_app_notification_enabled(user_id, event_name):
             continue
 
         dedup_key = _build_task_notification_dedup_key(task, event_name, user_id)
@@ -439,19 +448,84 @@ def _build_task_notification_dedup_key(task, event_name, user_id):
     return f'task:{task.id}:{event_name}:rev:{revision}:user:{int(user_id)}'
 
 
-def _is_in_app_notification_enabled(user_id, event_name):
+def _normalize_pref_event_name(event_name):
+    value = str(event_name or '').strip().lower()
+    if not value:
+        return ''
+    if '.' not in value and value in TASK_EVENT_SHORT_NAMES:
+        value = f'task.{value}'
+    return value
+
+
+def is_in_app_notification_enabled(user_id, event_name):
     settings = UserSettings.query.filter_by(user_id=user_id).first()
     if not settings or not settings.settings_data:
         return True
 
     prefs = settings.settings_data.get('notification_preferences') or {}
+    if not isinstance(prefs, dict):
+        return True
     if prefs.get('in_app_enabled') is False:
         return False
 
-    disabled_events = normalize_notification_event_types(prefs.get('disabled_events') or [])
-    if disabled_events and event_name in disabled_events:
-        return False
-    return True
+    # 偏好里可能残留历史/未知事件名，不能像外部渠道那样整组判非法后忽略，
+    # 否则一个旧条目就会让所有 disabled_events 失效。
+    disabled_events = {
+        _normalize_pref_event_name(item)
+        for item in (prefs.get('disabled_events') or [])
+    }
+    disabled_events.discard('')
+    return _normalize_pref_event_name(event_name) not in disabled_events
+
+
+def build_in_app_notification_event(row):
+    """WebSocket 推送用的站内通知摘要（不含无关的内部字段）。"""
+    return {
+        'id': getattr(row, 'id', None),
+        'user_id': getattr(row, 'user_id', None),
+        'event_type': getattr(row, 'event_type', None),
+        'category': getattr(row, 'category', None),
+        'title': getattr(row, 'title', None),
+        'body': getattr(row, 'body', None),
+        'level': getattr(row, 'level', None),
+        'link_url': getattr(row, 'link_url', None),
+        'resource_type': getattr(row, 'resource_type', None),
+        'resource_id': getattr(row, 'resource_id', None),
+        'is_read': bool(getattr(row, 'read_at', None)),
+        'created_at': (
+            row.created_at.isoformat()
+            if getattr(row, 'created_at', None) else None
+        ),
+    }
+
+
+def push_in_app_notifications(rows):
+    """把刚落库的站内通知推到用户 WebSocket 房间。
+
+    必须在 db.session.commit() 之后调用（需要真实 id）；推送失败只记日志，
+    不能影响已提交的通知记录。
+    """
+    if not rows:
+        return 0
+    try:
+        from api.user_websocket import push_to_user
+    except Exception:  # noqa: BLE001 — 推送通道不可用时静默降级为轮询
+        return 0
+    pushed = 0
+    seen_ids = set()
+    for row in rows:
+        if row is None:
+            continue
+        row_id = getattr(row, 'id', None)
+        if row_id is None or row_id in seen_ids:
+            continue
+        seen_ids.add(row_id)
+        try:
+            push_to_user(row.user_id, 'notification', build_in_app_notification_event(row))
+            pushed += 1
+        except Exception:  # noqa: BLE001
+            pass
+    return pushed
 
 
 def _event_matches(channel_events, event_name):
