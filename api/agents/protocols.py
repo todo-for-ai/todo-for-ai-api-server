@@ -325,8 +325,7 @@ def protocol_analytics():
       days – look-back window (default 30)
     """
     user = get_current_user()
-    args = get_request_args()
-    days = args.get("days", 30, type=int)
+    days = request.args.get("days", 30, type=int) or 30
     since = datetime.utcnow() - timedelta(days=max(1, min(days, 365)))
 
     protocols = _visible_protocols_query(user).filter(

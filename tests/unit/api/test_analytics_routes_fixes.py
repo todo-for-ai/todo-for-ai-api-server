@@ -296,3 +296,38 @@ def test_sse_stream_yields_initial_connected_comment_immediately(client, db_sess
         assert first_text == ": connected\n\n"
     finally:
         resp.close()
+
+
+def test_cross_project_query_params_are_read_from_request_args(client, db_session):
+    """capabilities/capability/limit 等自定义查询参数不能被 get_request_args 吞掉。"""
+    user = _make_user(db_session)
+    agent = _make_agent(db_session, user, f"cap_{uuid.uuid4().hex[:4]}")
+    project = _make_project(db_session, user)
+    headers = _headers(user)
+
+    resp = client.get(
+        f"{BASE_URL}/agents/cross-project/capable-agents?capabilities=test",
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.get_data(as_text=True)[:300]
+    assert resp.get_json()["data"] == []
+
+    resp = client.get(
+        f"{BASE_URL}/agents/cross-project/discover-agents?capability=test",
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.get_data(as_text=True)[:300]
+
+    resp = client.get(
+        f"{BASE_URL}/agents/{agent.id}/cross-project-tasks?limit=5",
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.get_data(as_text=True)[:300]
+    assert resp.get_json()["data"] == []
+
+    resp = client.get(
+        f"{BASE_URL}/agents/protocols/analytics?days=7",
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.get_data(as_text=True)[:300]
+    assert resp.get_json()["data"]["total_protocols"] == 0
