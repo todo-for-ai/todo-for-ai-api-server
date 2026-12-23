@@ -4,7 +4,7 @@
 
 from flask import Blueprint, current_app
 from datetime import datetime, date, timedelta
-from sqlalchemy import func, case
+from sqlalchemy import and_, func, case
 from sqlalchemy.orm import joinedload
 import threading
 
@@ -98,16 +98,17 @@ def _build_scope_stats(project_query, task_query):
         func.sum(case((Task.status == TaskStatus.TODO, 1), else_=0)).label('todo_tasks'),
         func.sum(case((Task.status == TaskStatus.IN_PROGRESS, 1), else_=0)).label('in_progress_tasks'),
         func.sum(case((Task.status == TaskStatus.REVIEW, 1), else_=0)).label('review_tasks'),
-        func.sum(case((Task.status == TaskStatus.DONE, 1), else_=0)).label('done_tasks')
+        func.sum(case((Task.status == TaskStatus.DONE, 1), else_=0)).label('done_tasks'),
+        func.sum(case((
+            and_(Task.is_ai_task.is_(True), Task.status.in_(PENDING_TASK_STATUSES)),
+            1,
+        ), else_=0)).label('ai_tasks'),
     ).first()
 
     total_tasks = int((task_stats_row.total_tasks if task_stats_row else 0) or 0)
     ai_tasks = 0
     if total_tasks <= LARGE_DATASET_THRESHOLD:
-        ai_tasks = task_query.filter(
-            Task.is_ai_task.is_(True),
-            Task.status.in_(PENDING_TASK_STATUSES)
-        ).count()
+        ai_tasks = int((task_stats_row.ai_tasks if task_stats_row else 0) or 0)
 
     return {
         'projects': {
@@ -456,37 +457,100 @@ def get_activity_summary():
         if cached_data is not None:
             return ApiResponse.success(cached_data, "Activity summary retrieved successfully").to_response()
 
-        # 获取不同时间段的统计
-        stats_7d = UserActivity.get_user_activity_stats(current_user.id, days=7)
-        stats_30d = UserActivity.get_user_activity_stats(current_user.id, days=30)
-        stats_90d = UserActivity.get_user_activity_stats(current_user.id, days=90)
-        stats_365d = UserActivity.get_user_activity_stats(current_user.id, days=365)
-
-        # 计算连续活跃天数
-        consecutive_days = _get_consecutive_active_days(current_user.id)
-
-        # 获取最活跃的一天
-        most_active_day = UserActivity.query.filter_by(user_id=current_user.id)\
-            .order_by(UserActivity.total_activity_count.desc())\
-            .first()
-
-        response_data = {
-            'stats_7d': stats_7d,
-            'stats_30d': stats_30d,
-            'stats_90d': stats_90d,
-            'stats_365d': stats_365d,
-            'consecutive_active_days': consecutive_days,
-            'most_active_day': {
-                'date': most_active_day.activity_date.isoformat() if most_active_day else None,
-                'count': most_active_day.total_activity_count if most_active_day else 0
-            }
-        }
+        # 单次拉取该用户全部按日聚合行，内存计算各时间窗、连续天数和最活跃日，
+        # 避免同一请求里重复扫描 user_activity 6 次（5 次窗口聚合 + 1 次排序）。
+        response_data = _build_activity_summary(current_user.id)
         _dashboard_cache_set(cache_key, response_data, DASHBOARD_ACTIVITY_SUMMARY_CACHE_TTL_SECONDS)
 
         return ApiResponse.success(response_data, "Activity summary retrieved successfully").to_response()
 
     except Exception as e:
         return ApiResponse.error(f"Failed to get activity summary: {str(e)}", 500).to_response()
+
+
+def _coerce_activity_date(value):
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def _load_activity_rows(user_id):
+    return UserActivity.query.filter(
+        UserActivity.user_id == user_id
+    ).with_entities(
+        UserActivity.activity_date,
+        UserActivity.total_activity_count,
+        UserActivity.task_created_count,
+        UserActivity.task_updated_count,
+        UserActivity.task_status_changed_count,
+        UserActivity.task_completed_count,
+    ).all()
+
+
+def _build_activity_summary(user_id):
+    today = date.today()
+    rows = []
+    for row in _load_activity_rows(user_id):
+        day = _coerce_activity_date(row.activity_date)
+        if day is None:
+            continue
+        rows.append((
+            day,
+            int(row.total_activity_count or 0),
+            int(row.task_created_count or 0),
+            int(row.task_updated_count or 0),
+            int(row.task_status_changed_count or 0),
+            int(row.task_completed_count or 0),
+        ))
+
+    def _window_stats(days):
+        start_date = today - timedelta(days=days - 1)
+        total_created = total_updated = total_status_changed = 0
+        total_completed = total_activities = active_days = 0
+        for day, total, created, updated, status_changed, completed in rows:
+            if start_date <= day <= today:
+                active_days += 1
+                total_activities += total
+                total_created += created
+                total_updated += updated
+                total_status_changed += status_changed
+                total_completed += completed
+        return {
+            'total_created': total_created,
+            'total_updated': total_updated,
+            'total_status_changed': total_status_changed,
+            'total_completed': total_completed,
+            'total_activities': total_activities,
+            'active_days': active_days,
+            'period_days': days,
+        }
+
+    active_dates = {row[0] for row in rows if row[1] > 0}
+    consecutive_days = 0
+    current_date = today
+    while consecutive_days < 365 and current_date in active_dates:
+        consecutive_days += 1
+        current_date -= timedelta(days=1)
+
+    most_active = max(rows, key=lambda row: row[1]) if rows else None
+    return {
+        'stats_7d': _window_stats(7),
+        'stats_30d': _window_stats(30),
+        'stats_90d': _window_stats(90),
+        'stats_365d': _window_stats(365),
+        'consecutive_active_days': consecutive_days,
+        'most_active_day': {
+            'date': most_active[0].isoformat() if most_active else None,
+            'count': most_active[1] if most_active else 0,
+        },
+    }
 
 
 def _get_consecutive_active_days(user_id):

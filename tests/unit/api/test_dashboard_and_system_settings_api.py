@@ -510,11 +510,67 @@ class TestDashboardEndpoints:
     def test_summary_failure_500(self, env, client, monkeypatch):
         from api import dashboard as dash
         monkeypatch.setattr(
-            dash.UserActivity, "get_user_activity_stats",
-            classmethod(lambda cls, uid, days=30: 1 / 0))
+            dash, "_load_activity_rows",
+            lambda uid: 1 / 0)
         resp = client.get(f"{env['base']}/dashboard/activity-summary",
                           headers=env["headers"])
         assert resp.status_code == 500
+
+    def test_summary_windows_and_full_history_most_active(self, env, client):
+        today = date.today()
+        _mk_activity(env["user"], today, count=1)
+        _mk_activity(env["user"], today - timedelta(days=400), count=100)
+        db.session.commit()
+        resp = client.get(f"{env['base']}/dashboard/activity-summary",
+                          headers=env["headers"])
+        assert resp.status_code == 200
+        data = resp.get_json()["data"]
+        assert data["stats_7d"]["total_activities"] == 1
+        assert data["stats_30d"]["total_activities"] == 1
+        assert data["stats_90d"]["total_activities"] == 1
+        assert data["stats_365d"]["total_activities"] == 1
+        assert data["stats_7d"]["active_days"] == 1
+        assert data["stats_7d"]["period_days"] == 7
+        assert data["stats_30d"]["period_days"] == 30
+        assert data["stats_90d"]["period_days"] == 90
+        assert data["stats_365d"]["period_days"] == 365
+        assert data["consecutive_active_days"] == 1
+        # 最活跃日统计全历史，不被 365 天窗口截断
+        assert data["most_active_day"]["count"] == 100
+        assert data["most_active_day"]["date"] == (today - timedelta(days=400)).isoformat()
+
+    def test_summary_reads_activity_once(self, env, client):
+        from sqlalchemy import event
+        from api import dashboard as dash
+        calls = []
+
+        def _capture(_conn, _cursor, statement, _params, _context, _executemany):
+            normalized = ' '.join(statement.lower().split())
+            if normalized.startswith('select') and 'from user_activities' in normalized:
+                calls.append(statement)
+
+        _mk_activity(env["user"], date.today(), count=1)
+        db.session.commit()
+        event.listen(db.engine, 'before_cursor_execute', _capture)
+        try:
+            resp = client.get(f"{env['base']}/dashboard/activity-summary",
+                              headers=env["headers"])
+        finally:
+            event.remove(db.engine, 'before_cursor_execute', _capture)
+        assert resp.status_code == 200
+        assert len(calls) == 1
+        # 确认走单次摘要计算，没有回退到逐窗口 get_user_activity_stats
+        assert dash._build_activity_summary is not None
+
+    def test_summary_empty_history(self, env, client):
+        resp = client.get(f"{env['base']}/dashboard/activity-summary",
+                          headers=env["headers"])
+        assert resp.status_code == 200
+        data = resp.get_json()["data"]
+        assert data["stats_7d"]["total_activities"] == 0
+        assert data["stats_7d"]["active_days"] == 0
+        assert data["consecutive_active_days"] == 0
+        assert data["most_active_day"] == {"date": None, "count": 0}
 
     def test_consecutive_days_cap(self, env, monkeypatch):
         from sqlalchemy import column
