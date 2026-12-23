@@ -99,6 +99,15 @@ NOTIFICATION_EVENT_CATALOG: List[Dict[str, object]] = [
         'supports_in_app': True,
         'supports_external': False,
     },
+    {
+        'event_type': 'inbox.message',
+        'title': '站内信',
+        'description': '收到来自真实用户或 Agent 的新站内信时触发',
+        'category': 'message',
+        'default_level': 'info',
+        'supports_in_app': True,
+        'supports_external': False,
+    },
 ]
 
 SUPPORTED_NOTIFICATION_EVENT_TYPES = {item['event_type'] for item in NOTIFICATION_EVENT_CATALOG}
