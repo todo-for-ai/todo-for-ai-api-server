@@ -153,7 +153,7 @@ def workflow_run_duration_percentiles():
             WorkflowRun.started_at,
         )
         .filter(
-            WorkflowRun.status == WorkflowStatus.COMPLETED,
+            WorkflowRun.status == WorkflowStatus.SUCCEEDED,
             WorkflowRun.finished_at >= cutoff,
             WorkflowRun.started_at.isnot(None),
             WorkflowRun.finished_at.isnot(None),
@@ -350,7 +350,7 @@ def workflow_failure_correlation():
         window_hours = 2
 
     since = datetime.utcnow() - timedelta(days=days)
-    agent_ids = [a.id for a in [a.id for a in accessible_user_agents(user)]]
+    agent_ids = [a.id for a in accessible_user_agents(user)]
 
     failed_steps = (
         WorkflowStepRun.query
@@ -487,7 +487,7 @@ def workflow_failure_correlation_by_step():
         window_hours = 2
 
     since = datetime.utcnow() - timedelta(days=days)
-    agent_ids = [a.id for a in [a.id for a in accessible_user_agents(user)]]
+    agent_ids = [a.id for a in accessible_user_agents(user)]
 
     failed_steps = (
         WorkflowStepRun.query
@@ -605,7 +605,7 @@ def workflow_step_cofailure_matrix():
         limit = 8
 
     since = datetime.utcnow() - timedelta(days=days)
-    agent_ids = [a.id for a in [a.id for a in accessible_user_agents(user)]]
+    agent_ids = [a.id for a in accessible_user_agents(user)]
 
     # Get all failed step runs in window, grouped by run_id
     failed_steps = (

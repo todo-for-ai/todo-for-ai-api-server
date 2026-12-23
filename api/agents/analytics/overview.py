@@ -85,9 +85,9 @@ def task_allocation_fairness():
             agent_map[aid] = {"name": aname or f"Agent#{aid}", "total": 0, "completed": 0, "in_progress": 0, "assigned": 0}
         agent_map[aid]["total"] += cnt
         s = state.value if state else ""
-        if s == "completed":
+        if s == "done":
             agent_map[aid]["completed"] += cnt
-        elif s in ("claimed", "in_progress"):
+        elif s in ("claimed", "running"):
             agent_map[aid]["in_progress"] += cnt
         else:
             agent_map[aid]["assigned"] += cnt
@@ -95,6 +95,7 @@ def task_allocation_fairness():
     if not agent_map:
         return ApiResponse.success({
             "gini": 0.0,
+            "fairness_level": "equal",
             "agents": [],
             "lorenz_curve": [],
             "days": days,
@@ -165,14 +166,14 @@ def agent_workload_forecast():
     rows = (
         TaskAssignment.query
         .join(Agent, TaskAssignment.agent_id == Agent.id)
-        .filter(Agent.id.in_([a.id for a in accessible_user_agents(user)]), TaskAssignment.assigned_at >= since)
+        .filter(Agent.id.in_([a.id for a in accessible_user_agents(user)]), TaskAssignment.created_at >= since)
         .with_entities(
             TaskAssignment.agent_id,
             Agent.name,
-            func.date(TaskAssignment.assigned_at).label("d"),
+            func.date(TaskAssignment.created_at).label("d"),
             func.count(TaskAssignment.id).label("c"),
         )
-        .group_by(TaskAssignment.agent_id, Agent.name, func.date(TaskAssignment.assigned_at))
+        .group_by(TaskAssignment.agent_id, Agent.name, func.date(TaskAssignment.created_at))
         .all()
     )
 
