@@ -292,3 +292,63 @@ def test_hundred_sessions_reporting(client):
     assert data["summary"].get("running") == 100
     assert ClientSessionEvent.query.count() == 100
     assert elapsed < 30, f"100 sessions reporting too slow: {elapsed:.2f}s"
+
+
+def test_agent_session_token_auth_maps_to_agent_owner(client):
+    """agent-runtime 用 ags_ 会话令牌上报，会话归属 Agent 所有者用户。"""
+    from models import Agent, AgentSession
+
+    owner = _user("agent_owner")
+    other = _user("agent_other")
+    agent = Agent(name=f"runner-{uuid.uuid4().hex[:6]}", owner_id=owner.id, workspace_id=1)
+    db.session.add(agent)
+    db.session.commit()
+    session_row, raw_token = AgentSession.create_session(agent.id, 1, ttl_seconds=900)
+    db.session.add(session_row)
+    db.session.commit()
+    headers = {"Authorization": f"Bearer {raw_token}"}
+
+    resp = client.post(f"{BASE}/register", headers=headers, json={
+        "session_key": "cc-agent-1",
+        "client": "claude_code",
+        "title": "runtime 托管任务",
+        "cwd": "/workspace/task-1",
+        "metadata": {"host": "runner-1", "process_managed": True},
+    })
+    assert resp.status_code == 200
+    assert resp.get_json()["data"]["title"] == "runtime 托管任务"
+    assert client.post(f"{BASE}/cc-agent-1/progress", headers=headers, json={
+        "kind": "tool_use", "message": "调用工具 Edit", "percent": 60,
+        "tool_name": "Edit",
+    }).status_code == 200
+    assert client.post(f"{BASE}/cc-agent-1/end", headers=headers, json={
+        "state": "completed",
+        "metadata": {"exit_code": 0, "duration_ms": 1234},
+    }).status_code == 200
+
+    # 所有者用户能在看板看到；其它用户不可见
+    data = client.get(f"{BASE}?include_ended=1", headers=_headers(owner)).get_json()["data"]
+    assert data["total"] == 1
+    assert data["items"][0]["session_key"] == "cc-agent-1"
+    assert data["items"][0]["effective_state"] == "completed"
+    assert data["items"][0]["metadata"]["host"] == "runner-1"
+    assert data["items"][0]["metadata"]["exit_code"] == 0
+    assert client.get(f"{BASE}", headers=_headers(other)).get_json()["data"]["total"] == 0
+    assert client.get(f"{BASE}/cc-agent-1", headers=_headers(other)).status_code == 404
+
+
+def test_agent_session_token_rejects_inactive_or_revoked(client):
+    from models import Agent, AgentSession, AgentStatus
+
+    owner = _user("agent_inactive_owner")
+    agent = Agent(name=f"runner-{uuid.uuid4().hex[:6]}", owner_id=owner.id,
+                  workspace_id=1, status=AgentStatus.INACTIVE)
+    db.session.add(agent)
+    db.session.commit()
+    session_row, raw_token = AgentSession.create_session(agent.id, 1, ttl_seconds=900)
+    db.session.add(session_row)
+    db.session.commit()
+    headers = {"Authorization": f"Bearer {raw_token}"}
+    assert client.get(BASE, headers=headers).status_code == 401
+    assert client.post(f"{BASE}/register", headers=headers,
+                       json={"session_key": "x"}).status_code == 401
