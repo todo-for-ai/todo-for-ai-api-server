@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 
 from flask import request
 
+from core.dashboard_cache import dashboard_cached
 from ._shared import (
     agents_bp,
     ApiResponse,
@@ -23,6 +24,7 @@ from ._shared import (
 
 @agents_bp.route("/experiences/decay-by-domain", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def experiences_decay_by_domain():
     """Per-domain decay comparison for the user's experiences.
 
@@ -98,6 +100,7 @@ def experiences_decay_by_domain():
 
 @agents_bp.route("/experiences/decay-by-task-type", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def experiences_decay_by_task_type():
     """Per-task-type decay comparison for the user's experiences.
 
@@ -170,6 +173,7 @@ def experiences_decay_by_task_type():
 
 @agents_bp.route("/experiences/confidence-decay-forecast", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def experiences_confidence_decay_forecast():
     """Confidence decay forecast using linear regression on daily averages.
 
@@ -378,6 +382,7 @@ def decay_all_experiences():
 
 @agents_bp.route("/experiences/decay-alerts", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def experiences_decay_alerts():
     """Flag Agents whose experience-base confidence is declining.
 

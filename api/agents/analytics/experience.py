@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from flask import request
 from sqlalchemy import func
 
+from core.dashboard_cache import dashboard_cached
 from .._shared import (
     agents_bp,
     ApiResponse,
@@ -34,6 +35,7 @@ from .._shared import (
 
 @agents_bp.route("/experiences/stats", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def experiences_stats():
     """Aggregate AgentExperience stats for the current user.
 
@@ -144,6 +146,7 @@ def experiences_stats():
 
 @agents_bp.route("/experiences/scatter", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def experiences_scatter():
     """Confidence × reuse-count scatter points for the user's experiences.
 
@@ -200,6 +203,7 @@ def experiences_scatter():
 
 @agents_bp.route("/experiences/confidence-distribution", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def experiences_confidence_distribution():
     """Confidence interval distribution for the user's experiences.
 
@@ -262,6 +266,7 @@ def experiences_confidence_distribution():
 
 @agents_bp.route("/experiences/source-distribution", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def experiences_source_distribution():
     """Experience count by creation source for the current user.
 
@@ -321,6 +326,7 @@ def experiences_source_distribution():
 
 @agents_bp.route("/experiences/propagation-chain", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def experiences_propagation_chain():
     """Experience sharing propagation chain for the current user.
 
@@ -401,6 +407,7 @@ def experiences_propagation_chain():
 
 @agents_bp.route("/experiences/skill-coverage-radar", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def experiences_skill_coverage_radar():
     """Per-Agent skill coverage radar across experience domains.
 
@@ -491,6 +498,7 @@ def experiences_skill_coverage_radar():
 
 @agents_bp.route("/experiences/reuse-trend", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def experiences_reuse_trend():
     """Daily reuse + decay trend for the user's experiences.
 
@@ -592,6 +600,7 @@ def experiences_reuse_trend():
 
 @agents_bp.route("/experiences/low-confidence", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def experiences_low_confidence():
     """List the current user's valid experiences with low confidence.
 

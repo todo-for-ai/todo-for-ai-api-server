@@ -4,10 +4,18 @@ Security event endpoints — unified event log, export, daily trend, by-agent.
 
 import csv
 import io
+import json
 from datetime import datetime
 
 from flask import make_response, request
 from sqlalchemy import or_
+
+from core.dashboard_cache import (
+    SECURITY_EVENTS_CACHE_TTL_SECONDS,
+    dashboard_cached,
+    get_cached_value,
+    set_cached_value,
+)
 
 from ._shared import (
     agents_bp,
@@ -53,6 +61,28 @@ def _collect_security_events(user, args):
             until = datetime.fromisoformat(until_str)
         except (ValueError, TypeError):
             return None, ApiResponse.error("Invalid 'until' datetime (use ISO 8601)", 400).to_response()
+
+    # 四个安全事件接口共享同一份采集结果（30s TTL，用户 + 过滤条件隔离）。
+    cache_identifier = json.dumps(
+        {
+            "agent_id": agent_filter,
+            "workflow_run_id": run_filter,
+            "event_type": event_type_filter,
+            "severity": severity_filter,
+            "search": search,
+            "since": since.isoformat() if since else None,
+            "until": until.isoformat() if until else None,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    cached_events = get_cached_value(
+        user.id, "security_events", cache_identifier,
+        ttl_seconds=SECURITY_EVENTS_CACHE_TTL_SECONDS,
+    )
+    if cached_events is not None:
+        return cached_events, None
 
     events = []
 
@@ -167,6 +197,10 @@ def _collect_security_events(user, args):
             if search in (e.get("title") or "").lower()
             or search in (e.get("detail") or "").lower()
         ]
+    set_cached_value(
+        user.id, "security_events", cache_identifier, events,
+        ttl_seconds=SECURITY_EVENTS_CACHE_TTL_SECONDS,
+    )
     return events, None
 
 
@@ -174,6 +208,7 @@ def _collect_security_events(user, args):
 
 @agents_bp.route("/security/events", methods=["GET"])
 @unified_auth_required
+@dashboard_cached('security_events')
 def list_security_events():
     """Unified security event log: aggregates sandbox violations, agent
     conflicts, and security-relevant audit entries (sandbox./conflict./
@@ -212,6 +247,7 @@ def list_security_events():
 
 @agents_bp.route("/security/events/export", methods=["GET"])
 @unified_auth_required
+@dashboard_cached('security_events')
 def export_security_events():
     """Export the unified security event log as CSV or JSON.
 
@@ -273,6 +309,7 @@ def export_security_events():
 
 @agents_bp.route("/security/events/daily-trend", methods=["GET"])
 @unified_auth_required
+@dashboard_cached('security_events')
 def security_events_daily_trend():
     """Daily aggregation of security events for trend visualization.
 
@@ -320,6 +357,7 @@ def security_events_daily_trend():
 
 @agents_bp.route("/security/events/by-agent", methods=["GET"])
 @unified_auth_required
+@dashboard_cached('security_events')
 def security_events_by_agent():
     """Per-agent aggregation of security events for ranking.
 

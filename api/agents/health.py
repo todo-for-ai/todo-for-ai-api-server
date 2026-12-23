@@ -6,6 +6,7 @@
 
 from flask import request
 
+from core.dashboard_cache import dashboard_cached
 from ._shared import ApiResponse, agents_bp, get_current_user, unified_auth_required
 from services.agent_health_analytics import (
     compute_agent_health,
@@ -43,6 +44,7 @@ def _parse_agent_id():
 
 @agents_bp.route("/health", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_health():
     """Per-Agent composite health score for the current user.
 
@@ -59,6 +61,7 @@ def agent_health():
 
 @agents_bp.route("/health/alerts", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_health_alerts():
     """Low-health Agent alert list with triggering reasons and recommendations."""
     user = get_current_user()
@@ -78,6 +81,7 @@ def agent_health_alerts():
 
 @agents_bp.route("/health/trend", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_health_trend():
     """Daily reputation-derived health trend (optionally for one ``agent_id``)."""
     user = get_current_user()
@@ -88,6 +92,7 @@ def agent_health_trend():
 
 @agents_bp.route("/health/state-transitions", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_health_state_transitions():
     """Health state transition flow (healthy/degraded/critical), Sankey-style."""
     user = get_current_user()

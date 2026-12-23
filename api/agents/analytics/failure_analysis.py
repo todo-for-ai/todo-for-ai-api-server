@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from flask import request
 from sqlalchemy import func
 
+from core.dashboard_cache import dashboard_cached
 from .._shared import (
     agents_bp,
     ApiResponse,
@@ -21,6 +22,7 @@ from .._shared import (
 
 @agents_bp.route("/run-resource-usage", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_run_resource_usage():
     """Agent run resource usage ranking.
 
@@ -92,6 +94,7 @@ def agent_run_resource_usage():
 
 @agents_bp.route("/failure-reasons", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_failure_reasons():
     """Distribution of Agent run failure reasons for the current user.
 
@@ -168,6 +171,7 @@ def agent_failure_reasons():
 
 @agents_bp.route("/failure-error-patterns", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_failure_error_patterns():
     """Agent failure error pattern clustering for the current user.
 
@@ -247,6 +251,7 @@ def agent_failure_error_patterns():
 
 @agents_bp.route("/run-resource-trend", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_run_resource_trend():
     """Per-agent daily run count and average duration trend.
 

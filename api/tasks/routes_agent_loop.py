@@ -239,7 +239,7 @@ def submit_task_feedback(task_id):
     if project:
         project.last_activity_at = datetime.utcnow()
     db.session.commit()
-    invalidate_user_caches(g.current_user.id)
+    invalidate_user_caches(g.current_user.id, invalidate_dashboard=True)
 
     try:
         if status_changed:

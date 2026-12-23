@@ -233,7 +233,7 @@ def _collect_org_user_ids(organization_id):
 
 def _invalidate_org_users(organization_id):
     for user_id in _collect_org_user_ids(organization_id):
-        invalidate_user_caches(user_id)
+        invalidate_user_caches(user_id, invalidate_dashboard=True)
 
 
 def _accessible_org_query(current_user):

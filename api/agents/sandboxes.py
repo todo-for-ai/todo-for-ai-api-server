@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from flask import request
 from sqlalchemy import func
 
+from core.dashboard_cache import dashboard_cached
 from ._shared import (
     agents_bp,
     ApiResponse,
@@ -571,6 +572,7 @@ def list_execution_violations(execution_id):
 
 @agents_bp.route("/sandboxes/dashboard", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def sandbox_dashboard():
     """Aggregate sandbox stats for the current user."""
     user = get_current_user()
@@ -609,6 +611,7 @@ def sandbox_dashboard():
 
 @agents_bp.route("/sandboxes/violation-trend", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def sandbox_violation_trend():
     """Daily sandbox violation counts + by-type breakdown for the current user.
 
@@ -657,6 +660,7 @@ def sandbox_violation_trend():
 
 @agents_bp.route("/sandboxes/violations-by-agent", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def sandbox_violations_by_agent():
     """Per-Agent sandbox violation counts for the current user.
 
@@ -706,6 +710,7 @@ def sandbox_violations_by_agent():
 
 @agents_bp.route("/sandboxes/template-usage", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def sandbox_template_usage():
     """Sandbox policy template instantiation stats for the current user.
 

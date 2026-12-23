@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from flask import request
 from sqlalchemy import func
 
+from core.dashboard_cache import dashboard_cached
 from ._shared import (
     agents_bp,
     ApiResponse,
@@ -364,6 +365,7 @@ def auto_extract_knowledge(agent_id):
 
 @agents_bp.route("/knowledge-propagation-network", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def knowledge_propagation_network():
     """Build a cross-Agent knowledge propagation network.
 

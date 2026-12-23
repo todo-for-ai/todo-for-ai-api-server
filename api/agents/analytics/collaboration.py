@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from flask import request
 from sqlalchemy import func
 
+from core.dashboard_cache import dashboard_cached
 from .._shared import (
     agents_bp,
     ApiResponse,
@@ -22,6 +23,7 @@ from .._shared import (
 
 @agents_bp.route("/collaboration-graph", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def collaboration_graph():
     """Platform-wide Agent collaboration graph derived from direct-message
     audit logs. Returns nodes (agents) and edges (message pairs with counts
@@ -117,6 +119,7 @@ def collaboration_graph():
 
 @agents_bp.route("/collaboration-graph-timeline", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def collaboration_graph_timeline():
     """Day-by-day collaboration graph snapshots for timeline replay.
 
@@ -230,6 +233,7 @@ def collaboration_graph_timeline():
 
 @agents_bp.route("/task-handoff-stats", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_task_handoff_stats():
     """Agent task handoff statistics.
 

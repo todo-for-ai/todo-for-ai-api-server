@@ -2,6 +2,7 @@
 Tasks API - completion analysis and forecast routes.
 """
 
+from core.dashboard_cache import dashboard_cached
 from ._shared import (
     tasks_bp,
     datetime,
@@ -27,6 +28,7 @@ from ._shared import (
 
 @tasks_bp.route('/completion-by-project', methods=['GET'])
 @unified_auth_required
+@dashboard_cached()
 def task_completion_by_project():
     """Daily task completion trend grouped by project for the current user.
 
@@ -101,6 +103,7 @@ def task_completion_by_project():
 
 @tasks_bp.route("/completion-by-assignee", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def task_completion_by_assignee():
     """Daily task completion trend grouped by assignee (Agent) for the current user.
 
@@ -175,6 +178,7 @@ def task_completion_by_assignee():
 
 @tasks_bp.route("/completion-by-priority", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def task_completion_by_priority():
     """Task completion rate by priority for the current user's projects.
 
@@ -246,6 +250,7 @@ def task_completion_by_priority():
 
 @tasks_bp.route('/completion-rate-by-project', methods=['GET'])
 @unified_auth_required
+@dashboard_cached()
 def task_completion_rate_by_project():
     """Task completion rate snapshot comparison across projects.
 
@@ -320,6 +325,7 @@ def task_completion_rate_by_project():
 
 @tasks_bp.route('/completion-forecast', methods=['GET'])
 @unified_auth_required
+@dashboard_cached()
 def task_completion_forecast():
     """Task completion forecast based on historical velocity.
 
@@ -407,6 +413,7 @@ def task_completion_forecast():
 
 @tasks_bp.route("/comment-sentiment-trend", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def task_comment_sentiment_trend():
     """Task comment sentiment trend.
 

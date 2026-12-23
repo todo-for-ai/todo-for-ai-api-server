@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from flask import request
 from sqlalchemy import func
 
+from core.dashboard_cache import dashboard_cached
 from .._shared import (
     agents_bp,
     ApiResponse,
@@ -37,6 +38,7 @@ from .._shared import (
 
 @agents_bp.route("/task-allocation-fairness", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def task_allocation_fairness():
     """Analyze task allocation fairness across agents using Gini coefficient.
 
@@ -140,6 +142,7 @@ def task_allocation_fairness():
 
 @agents_bp.route("/workload-forecast", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_workload_forecast():
     """Forecast each Agent's near-future task load via linear regression.
 
