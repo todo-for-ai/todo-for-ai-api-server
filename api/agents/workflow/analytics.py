@@ -28,8 +28,37 @@ from .._shared import (
     WorkflowStepRun,
     WorkflowStatus,
     SandboxViolation,
+    Task,
+    CollaborationProtocol,
+    accessible_user_agents,
+    accessible_user_project_ids,
 )
 from sqlalchemy import func
+
+
+def _run_scope(user):
+    """工作流运行范围：本人发起，或落在可访问共享项目内。"""
+    return db.or_(
+        WorkflowRun.owner_id == user.id,
+        WorkflowRun.project_id.in_(list(accessible_user_project_ids(user))),
+    )
+
+
+def _conflict_scope(user):
+    """冲突范围：本人名下，或关联任务/协议属于可访问共享项目。"""
+    project_ids = list(accessible_user_project_ids(user))
+    conditions = [AgentConflict.owner_id == user.id]
+    if project_ids:
+        task_ids = db.session.query(Task.id).filter(Task.project_id.in_(project_ids))
+        conditions.append(AgentConflict.task_id.in_(task_ids))
+        protocol_ids = db.session.query(CollaborationProtocol.id).filter(
+            db.or_(
+                CollaborationProtocol.project_id.in_(project_ids),
+                CollaborationProtocol.task_id.in_(task_ids),
+            )
+        )
+        conditions.append(AgentConflict.protocol_id.in_(protocol_ids))
+    return db.or_(*conditions)
 
 
 @agents_bp.route("/workflows/step-stats", methods=["GET"])
@@ -51,7 +80,7 @@ def workflow_step_stats():
     rows = (
         WorkflowStepRun.query
         .join(WorkflowRun, WorkflowStepRun.run_id == WorkflowRun.id)
-        .filter(WorkflowRun.owner_id == user.id)
+        .filter(_run_scope(user))
         .with_entities(
             WorkflowStepRun.step_key,
             WorkflowStepRun.status,
@@ -195,7 +224,7 @@ def workflow_step_failure_rate():
     rows = (
         WorkflowStepRun.query
         .join(WorkflowRun, WorkflowStepRun.run_id == WorkflowRun.id)
-        .filter(WorkflowRun.owner_id == user.id, WorkflowStepRun.created_at >= cutoff)
+        .filter(_run_scope(user), WorkflowStepRun.created_at >= cutoff)
         .with_entities(
             WorkflowStepRun.step_key,
             WorkflowStepRun.status,
@@ -256,7 +285,7 @@ def workflow_failed_steps_by_duration():
         WorkflowStepRun.query
         .join(WorkflowRun, WorkflowStepRun.run_id == WorkflowRun.id)
         .filter(
-            WorkflowRun.owner_id == user.id,
+            _run_scope(user),
             WorkflowStepRun.status == StepStatus.FAILED,
             WorkflowStepRun.started_at.isnot(None),
             WorkflowStepRun.finished_at.isnot(None),
@@ -321,7 +350,7 @@ def workflow_failure_correlation():
         window_hours = 2
 
     since = datetime.utcnow() - timedelta(days=days)
-    agent_ids = [a.id for a in Agent.query.filter_by(owner_id=user.id).with_entities(Agent.id).all()]
+    agent_ids = [a.id for a in [a.id for a in accessible_user_agents(user)]]
 
     failed_steps = (
         WorkflowStepRun.query
@@ -357,7 +386,7 @@ def workflow_failure_correlation():
     conflicts = (
         AgentConflict.query
         .filter(
-            AgentConflict.owner_id == user.id,
+            _conflict_scope(user),
             AgentConflict.created_at >= since - timedelta(hours=window_hours),
         )
         .with_entities(AgentConflict.created_at, AgentConflict.agent_ids)
@@ -458,7 +487,7 @@ def workflow_failure_correlation_by_step():
         window_hours = 2
 
     since = datetime.utcnow() - timedelta(days=days)
-    agent_ids = [a.id for a in Agent.query.filter_by(owner_id=user.id).with_entities(Agent.id).all()]
+    agent_ids = [a.id for a in [a.id for a in accessible_user_agents(user)]]
 
     failed_steps = (
         WorkflowStepRun.query
@@ -486,7 +515,7 @@ def workflow_failure_correlation_by_step():
     conflicts = (
         AgentConflict.query
         .filter(
-            AgentConflict.owner_id == user.id,
+            _conflict_scope(user),
             AgentConflict.created_at >= since - timedelta(hours=window_hours),
         )
         .with_entities(AgentConflict.created_at, AgentConflict.agent_ids, AgentConflict.conflict_type)
@@ -576,7 +605,7 @@ def workflow_step_cofailure_matrix():
         limit = 8
 
     since = datetime.utcnow() - timedelta(days=days)
-    agent_ids = [a.id for a in Agent.query.filter_by(owner_id=user.id).with_entities(Agent.id).all()]
+    agent_ids = [a.id for a in [a.id for a in accessible_user_agents(user)]]
 
     # Get all failed step runs in window, grouped by run_id
     failed_steps = (
@@ -661,7 +690,7 @@ def workflow_step_retry_topology():
 
     # Get workflow IDs owned by user
     wf_ids = [wid for wid, in WorkflowRun.query.filter(
-        WorkflowRun.owner_id == user.id,
+        _run_scope(user),
         WorkflowRun.finished_at.isnot(None),
         WorkflowRun.finished_at >= since,
     ).with_entities(WorkflowRun.workflow_id).all()]
@@ -675,7 +704,7 @@ def workflow_step_retry_topology():
         .filter(
             WorkflowStepRun.run_id.in_(
                 WorkflowRun.query.filter(
-                    WorkflowRun.owner_id == user.id,
+                    _run_scope(user),
                     WorkflowRun.finished_at >= since,
                 ).with_entities(WorkflowRun.id)
             ),
@@ -753,7 +782,7 @@ def workflow_step_hourly_distribution():
         .filter(
             WorkflowStepRun.run_id.in_(
                 WorkflowRun.query.filter(
-                    WorkflowRun.owner_id == user.id,
+                    _run_scope(user),
                     WorkflowRun.finished_at >= since,
                 ).with_entities(WorkflowRun.id)
             ),
@@ -821,7 +850,7 @@ def workflow_run_trend():
             sa_func.count(WorkflowRun.id).label("count"),
         )
         .filter(
-            WorkflowRun.owner_id == user.id,
+            _run_scope(user),
             WorkflowRun.finished_at.isnot(None),
             WorkflowRun.finished_at >= since,
         )
@@ -848,7 +877,7 @@ def workflow_run_trend():
         )
         .join(WorkflowRun, WorkflowStepRun.run_id == WorkflowRun.id)
         .filter(
-            WorkflowRun.owner_id == user.id,
+            _run_scope(user),
             WorkflowStepRun.status == StepStatus.FAILED,
             WorkflowStepRun.finished_at.isnot(None),
             WorkflowStepRun.finished_at >= since,
@@ -895,7 +924,7 @@ def workflow_success_rate_by_workflow():
     rows = (
         WorkflowRun.query
         .filter(
-            WorkflowRun.owner_id == user.id,
+            _run_scope(user),
             WorkflowRun.finished_at.isnot(None),
             WorkflowRun.finished_at >= since,
         )

@@ -29,6 +29,7 @@ from .._shared import (
     TaskAssignmentState,
     TaskStatus,
     Project,
+    accessible_user_agents,
 )
 
 
@@ -64,7 +65,7 @@ def task_allocation_fairness():
         TaskAssignment.query
         .join(Agent, TaskAssignment.agent_id == Agent.id)
         .filter(
-            Agent.owner_id == user.id,
+            Agent.id.in_([a.id for a in accessible_user_agents(user)]),
             TaskAssignment.created_at >= since,
         )
         .with_entities(
@@ -164,7 +165,7 @@ def agent_workload_forecast():
     rows = (
         TaskAssignment.query
         .join(Agent, TaskAssignment.agent_id == Agent.id)
-        .filter(Agent.owner_id == user.id, TaskAssignment.assigned_at >= since)
+        .filter(Agent.id.in_([a.id for a in accessible_user_agents(user)]), TaskAssignment.assigned_at >= since)
         .with_entities(
             TaskAssignment.agent_id,
             Agent.name,

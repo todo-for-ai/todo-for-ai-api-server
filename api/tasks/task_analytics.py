@@ -3,6 +3,7 @@ Tasks API - analytics and trend routes.
 """
 
 from core.dashboard_cache import dashboard_cached
+from services.project_access import accessible_user_project_ids
 from ._shared import (
     tasks_bp,
     datetime,
@@ -39,8 +40,9 @@ def task_stats():
     """
     user = get_current_user()
 
-    # 限定当前用户的项目
-    base_query = Task.query.join(Project).filter(Project.owner_id == user.id)
+    # 限定当前用户可访问的项目（owner 或活跃共享成员）
+    project_ids = list(accessible_user_project_ids(user))
+    base_query = Task.query.filter(Task.project_id.in_(project_ids))
 
     total = base_query.count()
     if total == 0:
@@ -182,8 +184,7 @@ def task_overdue_trend():
 
     base_query = (
         Task.query
-        .join(Project)
-        .filter(Project.owner_id == user.id)
+        .filter(Task.project_id.in_(list(accessible_user_project_ids(user))))
     )
     now = datetime.utcnow()
     since = now - timedelta(days=days)
@@ -256,9 +257,8 @@ def task_overdue_by_assignee():
     # Find overdue tasks with active assignments
     overdue_tasks = (
         Task.query
-        .join(Project)
         .filter(
-            Project.owner_id == user.id,
+            Task.project_id.in_(list(accessible_user_project_ids(user))),
             Task.due_date.isnot(None),
             Task.due_date < now,
             Task.status.in_(non_terminal),
@@ -346,7 +346,7 @@ def task_overdue_clustering():
         Task.query
         .join(Project)
         .filter(
-            Project.owner_id == user.id,
+            Task.project_id.in_(list(accessible_user_project_ids(user))),
             Task.due_date.isnot(None),
             Task.due_date < now,
             Task.status.in_(non_terminal),
@@ -414,9 +414,11 @@ def task_priority_trend():
 
     since = datetime.utcnow() - timedelta(days=days)
 
+    project_ids = list(accessible_user_project_ids(user))
+    task_scope = db.or_(Task.project_id.in_(project_ids), Task.owner_id == user.id)
     rows = (
         Task.query
-        .filter(Task.owner_id == user.id, Task.created_at >= since)
+        .filter(task_scope, Task.created_at >= since)
         .with_entities(
             func.date(Task.created_at).label("d"),
             Task.priority,
@@ -430,7 +432,7 @@ def task_priority_trend():
     priority_keys = ["critical", "high", "medium", "low"]
     trend: dict = {}  # {date_str: {priority: count}}
     for d, pri, cnt in rows:
-        ds = d.isoformat() if d else None
+        ds = d.isoformat() if hasattr(d, 'isoformat') else (str(d) if d else None)
         if not ds:
             continue
         bucket = trend.setdefault(ds, {})
@@ -486,8 +488,11 @@ def task_dependency_chain():
         limit = 10
     project_id = request.args.get("project_id", type=int)
 
-    from models.agent import Task
-    q = Task.query.filter(Task.owner_id == user.id, Task.parent_id == None)
+    project_ids = list(accessible_user_project_ids(user))
+    q = Task.query.filter(
+        db.or_(Task.project_id.in_(project_ids), Task.owner_id == user.id),
+        Task.parent_task_id == None,
+    )
     if project_id:
         q = q.filter(Task.project_id == project_id)
 
@@ -506,7 +511,7 @@ def task_dependency_chain():
             if tid in visited:
                 continue
             visited.add(tid)
-            children = Task.query.filter_by(parent_id=tid).all()
+            children = Task.query.filter_by(parent_task_id=tid).all()
             for child in children:
                 if child.id not in visited:
                     all_ids.append(child.id)
@@ -579,8 +584,9 @@ def task_rework_analysis():
     reworked_task_ids = list(task_rework_count.keys())
     # Scope to the current user's tasks via project ownership (canonical pattern)
     tasks = (
-        Task.query.join(Project).filter(
-            Task.id.in_(reworked_task_ids), Project.owner_id == user.id
+        Task.query.filter(
+            Task.id.in_(reworked_task_ids),
+            Task.project_id.in_(list(accessible_user_project_ids(user))),
         ).all()
     )
     if not tasks:

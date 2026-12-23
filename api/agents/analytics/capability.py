@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 
 from flask import request
 from sqlalchemy import func
+from sqlalchemy import false as sa_false
 
 from core.dashboard_cache import dashboard_cached
 from .._shared import (
@@ -24,6 +25,10 @@ from .._shared import (
     TaskAssignment,
     TaskStatus,
     Project,
+    AgentStatus,
+    accessible_user_agents,
+    accessible_user_project_ids,
+    ACTIVE_ASSIGNMENT_STATES,
 )
 
 
@@ -53,8 +58,8 @@ def agent_capability_gap_analysis():
         limit = 10
         min_confidence = 0.5
 
-    # Get all user's agents
-    agents = Agent.query.filter_by(owner_id=user.id).all()
+    # 当前用户可访问的 Agent（本人 + 共享项目内获授权 Agent）
+    agents = accessible_user_agents(user)
 
     results = []
     for agent in agents:
@@ -187,16 +192,16 @@ def agent_skill_matching():
     except (TypeError, ValueError):
         limit = 10
 
-    from models.agent import Task, TaskAssignment
     # Find unassigned in-progress tasks
+    project_ids = list(accessible_user_project_ids(user))
     unassigned_tasks = (
         Task.query
         .filter(
-            Task.owner_id == user.id,
-            Task.status == "in_progress",
+            db.or_(Task.project_id.in_(project_ids), Task.owner_id == user.id),
+            Task.status == TaskStatus.IN_PROGRESS,
             ~Task.id.in_(
                 TaskAssignment.query
-                .filter(TaskAssignment.status == "active")
+                .filter(TaskAssignment.state.in_(ACTIVE_ASSIGNMENT_STATES))
                 .with_entities(TaskAssignment.task_id)
             ),
         )
@@ -206,7 +211,10 @@ def agent_skill_matching():
     )
 
     # Get all active agents with capabilities
-    agents = Agent.query.filter(Agent.owner_id == user.id, Agent.status == "active").all()
+    agents = [
+        a for a in accessible_user_agents(user)
+        if a.status == AgentStatus.ACTIVE
+    ]
     agent_caps = {}
     for a in agents:
         caps = set()
@@ -223,7 +231,7 @@ def agent_skill_matching():
     results = []
     for task in unassigned_tasks:
         # Extract keywords from task title and description
-        text = (task.title or "") + " " + (task.description or "")
+        text = (task.title or "") + " " + (task.content or "")
         keywords = set(w.lower() for w in text.split() if len(w) > 2)
         if not keywords:
             continue
@@ -278,11 +286,12 @@ def agent_specialization_evolution():
     days = weeks * 7
     since = datetime.utcnow() - timedelta(days=days)
 
+    agent_ids = [a.id for a in accessible_user_agents(user)]
     rows = (
         AgentExperience.query
         .join(Agent, AgentExperience.agent_id == Agent.id)
         .filter(
-            Agent.owner_id == user.id,
+            AgentExperience.agent_id.in_(agent_ids) if agent_ids else sa_false(),
             AgentExperience.created_at >= since,
             AgentExperience.domain.isnot(None),
         )
@@ -375,8 +384,9 @@ def capability_supply_demand():
             return [str(c) for c in raw if c]
         return []
 
-    # supply: capabilities declared by the user's agents
-    agents = Agent.query.filter_by(owner_id=user.id).with_entities(Agent.capabilities).all()
+    # supply: capabilities declared by the user's accessible agents
+    agent_ids = [a.id for a in accessible_user_agents(user)]
+    agents = Agent.query.filter(Agent.id.in_(agent_ids)).with_entities(Agent.capabilities).all() if agent_ids else []
     supply = {}
     agent_total = 0
     for (caps,) in agents:
@@ -392,7 +402,7 @@ def capability_supply_demand():
         Task.query
         .join(Project, Task.project_id == Project.id)
         .filter(
-            Project.owner_id == user.id,
+            Task.project_id.in_(list(accessible_user_project_ids(user))),
             Task.status.in_([
                 TaskStatus.TODO,
                 TaskStatus.IN_PROGRESS,

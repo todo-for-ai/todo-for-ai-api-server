@@ -6,7 +6,7 @@ timeline snapshots, and task handoff statistics.
 from datetime import datetime, timedelta
 
 from flask import request
-from sqlalchemy import func
+from sqlalchemy import func, false, or_
 
 from core.dashboard_cache import dashboard_cached
 from .._shared import (
@@ -18,8 +18,15 @@ from .._shared import (
     Agent,
     AgentReputation,
     AuditLog,
+    accessible_user_project_ids,
 )
 
+
+def _audit_project_scope(user, user_column):
+    project_ids = list(accessible_user_project_ids(user))
+    if not project_ids:
+        return user_column == user.id
+    return or_(user_column == user.id, AuditLog.project_id.in_(project_ids))
 
 @agents_bp.route("/collaboration-graph", methods=["GET"])
 @unified_auth_required
@@ -46,7 +53,7 @@ def collaboration_graph():
     q = AuditLog.query.filter(
         AuditLog.action == "agent.direct_message",
         AuditLog.resource_type == "agent",
-        AuditLog.actor_user_id == user.id,
+        _audit_project_scope(user, AuditLog.actor_user_id),
         AuditLog.actor_agent_id.isnot(None),
     )
     since = request.args.get("since")
@@ -152,7 +159,7 @@ def collaboration_graph_timeline():
         AuditLog.query.filter(
             AuditLog.action == "agent.direct_message",
             AuditLog.resource_type == "agent",
-            AuditLog.actor_user_id == user.id,
+            _audit_project_scope(user, AuditLog.actor_user_id),
             AuditLog.actor_agent_id.isnot(None),
             AuditLog.created_at >= since,
         )
@@ -258,7 +265,7 @@ def agent_task_handoff_stats():
     handoffs = (
         AuditLog.query
         .filter(
-            AuditLog.owner_id == user.id,
+            _audit_project_scope(user, AuditLog.owner_id),
             AuditLog.action == "agent.handoff",
             AuditLog.created_at >= since,
         )

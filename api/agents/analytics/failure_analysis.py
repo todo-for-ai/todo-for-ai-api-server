@@ -17,6 +17,7 @@ from .._shared import (
     Agent,
     AgentRun,
     AgentRunStatus,
+    accessible_user_agents,
 )
 
 
@@ -40,7 +41,7 @@ def agent_run_resource_usage():
         limit = 10
 
     since = datetime.utcnow() - timedelta(days=days)
-    agent_ids = [a.id for a in Agent.query.filter_by(owner_id=user.id).with_entities(Agent.id).all()]
+    agent_ids = [a.id for a in accessible_user_agents(user)]
     if not agent_ids:
         return ApiResponse.success({"items": [], "total_runs": 0}).to_response()
 
@@ -113,7 +114,7 @@ def agent_failure_reasons():
         limit = 15
 
     since = datetime.utcnow() - timedelta(days=days)
-    agent_ids = [a.id for a in Agent.query.filter_by(owner_id=user.id).with_entities(Agent.id).all()]
+    agent_ids = [a.id for a in accessible_user_agents(user)]
     if not agent_ids:
         return ApiResponse.success({"days": days, "total_failed_runs": 0, "items": []}).to_response()
 
@@ -191,7 +192,7 @@ def agent_failure_error_patterns():
         prefix_len = 40
 
     since = datetime.utcnow() - timedelta(days=days)
-    agent_ids = [a.id for a in Agent.query.filter_by(owner_id=user.id).with_entities(Agent.id).all()]
+    agent_ids = [a.id for a in accessible_user_agents(user)]
     if not agent_ids:
         return ApiResponse.success({"days": days, "patterns": [], "total_failed": 0}).to_response()
 
@@ -278,7 +279,7 @@ def agent_run_resource_trend():
         AgentRun.query
         .join(Agent, AgentRun.agent_id == Agent.id)
         .filter(
-            Agent.owner_id == user.id,
+            Agent.id.in_([a.id for a in accessible_user_agents(user)]),
             AgentRun.started_at >= since,
         )
         .with_entities(
