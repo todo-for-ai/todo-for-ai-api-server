@@ -17,11 +17,15 @@ Client Sessions API.
 
 import os
 from datetime import datetime
+from functools import wraps
 
 from flask import Blueprint, g, request
 
 from core.auth import unified_auth_required
 from models import (
+    Agent,
+    AgentSession,
+    ApiToken,
     CLIENT_SESSION_STATES,
     CLIENT_SESSION_TERMINAL_STATES,
     ClientSession,
@@ -29,6 +33,7 @@ from models import (
     Project,
     ProjectMember,
     Task,
+    User,
     db,
 )
 from .base import ApiResponse
@@ -42,6 +47,50 @@ except Exception:  # pragma: no cover - 仅缺包时触发
 
 
 client_sessions_bp = Blueprint('client_sessions', __name__)
+
+
+def _bearer_token():
+    auth_header = request.headers.get('Authorization')
+    if auth_header and auth_header.startswith('Bearer '):
+        return auth_header.split(' ', 1)[1].strip()
+    return request.args.get('token')
+
+
+def client_sessions_auth_required(f):
+    """客户端会话鉴权：API Token / AgentSession（ags_）/ JWT。
+
+    AgentSession 令牌来自 agent-runtime 等宿主，按 Agent 的 owner_id
+    （回退 creator_user_id）归属到用户，使宿主托管的 Claude Code 进程
+    可以上报到该用户的会话看板，而无需把用户 API Token 暴露给子进程。
+    """
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        token = _bearer_token()
+        if token:
+            api_token = ApiToken.verify_token(token)
+            if api_token:
+                g.current_token = api_token
+                g.current_user = api_token.user
+                g.auth_method = 'api_token'
+                return f(*args, **kwargs)
+            agent_session = AgentSession.verify_session_token(token)
+            if agent_session is not None:
+                agent = db.session.get(Agent, agent_session.agent_id)
+                status = str(getattr(agent.status, 'value', agent.status)).lower() if agent else ''
+                if agent is not None and status == 'active':
+                    owner_id = agent.owner_id or agent.creator_user_id
+                    user = db.session.get(User, owner_id) if owner_id else None
+                    if user is not None and user.is_active():
+                        g.current_token = None
+                        g.current_user = user
+                        g.current_agent = agent
+                        g.current_agent_session = agent_session
+                        g.auth_method = 'agent_session'
+                        return f(*args, **kwargs)
+        # 其余情况交给统一鉴权（JWT / API Token / 401）
+        return unified_auth_required(f)(*args, **kwargs)
+
+    return decorated_function
 
 _TERMINAL_STATES = set(CLIENT_SESSION_TERMINAL_STATES)
 _VALID_STATES = set(CLIENT_SESSION_STATES)
@@ -186,7 +235,7 @@ def _apply_fields(session, data, now):
 
 
 @client_sessions_bp.route('/client-sessions/register', methods=['POST'])
-@unified_auth_required
+@client_sessions_auth_required
 def register_client_session():
     user_id = _current_user_id()
     data = _json_body()
@@ -250,7 +299,7 @@ def register_client_session():
 
 
 @client_sessions_bp.route('/client-sessions/<session_key>/heartbeat', methods=['POST'])
-@unified_auth_required
+@client_sessions_auth_required
 def heartbeat_client_session(session_key):
     user_id = _current_user_id()
     session = _find_session(user_id, session_key)
@@ -271,7 +320,7 @@ def heartbeat_client_session(session_key):
 
 
 @client_sessions_bp.route('/client-sessions/<session_key>/progress', methods=['POST'])
-@unified_auth_required
+@client_sessions_auth_required
 def progress_client_session(session_key):
     user_id = _current_user_id()
     session = _find_session(user_id, session_key)
@@ -327,7 +376,7 @@ def progress_client_session(session_key):
 
 
 @client_sessions_bp.route('/client-sessions/<session_key>/end', methods=['POST'])
-@unified_auth_required
+@client_sessions_auth_required
 def end_client_session(session_key):
     user_id = _current_user_id()
     session = _find_session(user_id, session_key)
@@ -359,7 +408,7 @@ def end_client_session(session_key):
 
 
 @client_sessions_bp.route('/client-sessions', methods=['GET'])
-@unified_auth_required
+@client_sessions_auth_required
 def list_client_sessions():
     user_id = _current_user_id()
     stale_seconds = _stale_seconds()
@@ -420,7 +469,7 @@ def list_client_sessions():
 
 
 @client_sessions_bp.route('/client-sessions/clients', methods=['GET'])
-@unified_auth_required
+@client_sessions_auth_required
 def list_client_catalog():
     user_id = _current_user_id()
     counts = {}
@@ -441,7 +490,7 @@ def list_client_catalog():
 
 
 @client_sessions_bp.route('/client-sessions/<session_key>', methods=['GET'])
-@unified_auth_required
+@client_sessions_auth_required
 def get_client_session(session_key):
     user_id = _current_user_id()
     session = _find_session(user_id, session_key)

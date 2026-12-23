@@ -7,6 +7,12 @@ Todo for AI - 数据模型包
 from .base import db
 from .user import User, UserRole, UserStatus
 from .project import Project, ProjectStatus
+from .project_url import (
+    ProjectUrl,
+    PROJECT_URL_ENVIRONMENTS,
+    PROJECT_URL_ENVIRONMENT_ALIASES,
+    PROJECT_URL_ENVIRONMENT_LABELS,
+)
 from .organization import (
     Organization,
     OrganizationStatus,
@@ -169,6 +175,10 @@ __all__ = [
     'UserStatus',
     'Project',
     'ProjectStatus',
+    'ProjectUrl',
+    'PROJECT_URL_ENVIRONMENTS',
+    'PROJECT_URL_ENVIRONMENT_ALIASES',
+    'PROJECT_URL_ENVIRONMENT_LABELS',
     'Organization',
     'OrganizationStatus',
     'OrganizationMember',
