@@ -49,6 +49,12 @@ from models import (
     db,
 )
 from api.notification_service import is_in_app_notification_enabled
+from services.project_access import (
+    accessible_user_agents,
+    accessible_user_project_ids,
+    agent_can_access_project,
+    user_can_use_agent_in_shared_project,
+)
 
 
 ACTOR_USER = 'user'
@@ -415,18 +421,20 @@ def _assert_can_communicate(sender: Actor, recipient: Actor) -> None:
     if sender.type == ACTOR_USER and recipient.type == ACTOR_AGENT:
         user = _load_user(sender.id)
         agent = _load_agent(recipient.id)
-        if not (_user_owns_agent(user, agent)
-                or _user_can_access_agent_workspace(user, agent)):
-            raise InboxError('User and agent do not share a workspace', 403)
-        return
+        if (_user_owns_agent(user, agent)
+                or _user_can_access_agent_workspace(user, agent)
+                or user_can_use_agent_in_shared_project(user, agent)):
+            return
+        raise InboxError('User and agent do not share a workspace', 403)
 
     if sender.type == ACTOR_AGENT and recipient.type == ACTOR_USER:
         agent = _load_agent(sender.id)
         user = _load_user(recipient.id)
-        if not (_user_owns_agent(user, agent)
-                or _user_can_access_agent_workspace(user, agent)):
-            raise InboxError('User and agent do not share a workspace', 403)
-        return
+        if (_user_owns_agent(user, agent)
+                or _user_can_access_agent_workspace(user, agent)
+                or user_can_use_agent_in_shared_project(user, agent)):
+            return
+        raise InboxError('User and agent do not share a workspace', 403)
 
     sender_agent = _load_agent(sender.id)
     recipient_agent = _load_agent(recipient.id)
@@ -435,6 +443,15 @@ def _assert_can_communicate(sender: Actor, recipient: Actor) -> None:
     if (sender_agent.workspace_id
             and sender_agent.workspace_id == recipient_agent.workspace_id):
         return
+    sender_projects = accessible_user_project_ids(
+        db.session.get(User, sender_agent.owner_id or sender_agent.creator_user_id)
+    )
+    for pid in sender_projects:
+        project = db.session.get(Project, pid)
+        if (project is not None
+                and agent_can_access_project(sender_agent, project)
+                and agent_can_access_project(recipient_agent, project)):
+            return
     raise InboxError('Agents do not share a workspace or owner', 403)
 
 
@@ -1263,7 +1280,11 @@ def _candidate_agent_ids_for_user(user) -> Set[int]:
         Agent.status == AgentStatus.ACTIVE,
         or_(*conditions),
     ).all()
-    return {int(row[0]) for row in rows}
+    ids = {int(row[0]) for row in rows}
+    for agent in accessible_user_agents(user):
+        if agent.status == AgentStatus.ACTIVE:
+            ids.add(int(agent.id))
+    return ids
 
 
 def _candidate_user_ids_for_agent(agent: Agent) -> Set[int]:

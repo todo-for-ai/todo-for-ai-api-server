@@ -23,6 +23,9 @@ from ._shared import (
     get_request_args,
     validate_json_request,
     get_owned_agent_or_response,
+    get_user_agent_or_response,
+    accessible_user_project_ids,
+    agent_can_access_project,
     flush_sse_notifications,
     _client_ip,
 )
@@ -55,7 +58,7 @@ def agent_inbox(agent_id):
     """
     try:
         current_user = get_current_user()
-        agent, response = get_owned_agent_or_response(agent_id, current_user)
+        agent, response = get_user_agent_or_response(agent_id, current_user)
         if response:
             return response
 
@@ -64,10 +67,27 @@ def agent_inbox(agent_id):
         since_id = request.args.get("since_id", type=int)
         include_read = request.args.get("include_self", "false").lower() == "true"
 
+        # 收件箱覆盖 Agent 获授权访问的共享项目（含项目成员名下的 Agent）
+        visible_project_ids = accessible_user_project_ids(current_user)
+        authorized_project_ids = []
+        for project in Project.query.filter(Project.id.in_(list(visible_project_ids))).all():
+            if agent_can_access_project(agent, project):
+                authorized_project_ids.append(project.id)
+        if not authorized_project_ids:
+            return ApiResponse.success(
+                {
+                    "items": [],
+                    "agent_id": agent.id,
+                    "count": 0,
+                    **({"latest_id": since_id, "since_id": since_id} if since_id else {}),
+                },
+                "Agent inbox retrieved successfully",
+            ).to_response()
+
         base = (
             TaskEvent.query.join(Task, TaskEvent.task_id == Task.id)
             .join(Project, Task.project_id == Project.id)
-            .filter(Project.owner_id == current_user.id)
+            .filter(Task.project_id.in_(authorized_project_ids))
         )
 
         def directed_to_agent(event):

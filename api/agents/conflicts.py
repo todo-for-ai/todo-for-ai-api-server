@@ -39,7 +39,92 @@ from ._shared import (
     get_pagination_args,
     paginate_query,
     validate_json_request,
+    Project,
+    accessible_user_agents,
+    accessible_user_project_ids,
+    user_can_edit_project,
+    user_can_use_agent_in_shared_project,
+    user_can_view_project,
+    user_can_write_as_agent,
+    user_editable_project_ids,
 )
+
+
+def _protocol_project(protocol):
+    if protocol.project_id:
+        return db.session.get(Project, protocol.project_id)
+    if protocol.task_id:
+        task = db.session.get(Task, protocol.task_id)
+        return task.project if task else None
+    return None
+
+
+def _conflict_task_project(conflict):
+    if not conflict.task_id:
+        return None
+    task = db.session.get(Task, conflict.task_id)
+    return task.project if task else None
+
+
+def _conflict_protocol(conflict):
+    if not conflict.protocol_id:
+        return None
+    return db.session.get(CollaborationProtocol, conflict.protocol_id)
+
+
+def _can_view_conflict(user, conflict):
+    if conflict.owner_id == user.id:
+        return True
+    project = _conflict_task_project(conflict)
+    if project is not None and user_can_view_project(user, project):
+        return True
+    protocol = _conflict_protocol(conflict)
+    if protocol is not None:
+        protocol_project = _protocol_project(protocol)
+        if protocol_project is not None and user_can_view_project(user, protocol_project):
+            return True
+        initiator = db.session.get(Agent, protocol.initiator_agent_id)
+        if initiator is not None and user_can_use_agent_in_shared_project(user, initiator):
+            return True
+    for aid in conflict.agent_ids or []:
+        agent = db.session.get(Agent, aid)
+        if agent is not None and user_can_use_agent_in_shared_project(user, agent):
+            return True
+    return False
+
+
+def _can_edit_conflict(user, conflict):
+    if conflict.owner_id == user.id:
+        return True
+    project = _conflict_task_project(conflict)
+    if project is not None and user_can_edit_project(user, project):
+        return True
+    protocol = _conflict_protocol(conflict)
+    if protocol is not None:
+        protocol_project = _protocol_project(protocol)
+        if protocol_project is not None and user_can_edit_project(user, protocol_project):
+            return True
+        initiator = db.session.get(Agent, protocol.initiator_agent_id)
+        if initiator is not None and user_can_write_as_agent(user, initiator):
+            return True
+    return False
+
+
+def _visible_conflicts_query(user):
+    """当前用户可见的冲突：自己名下，或关联任务/协议位于其可访问项目。"""
+    project_ids = accessible_user_project_ids(user)
+    conditions = [AgentConflict.owner_id == user.id]
+    if project_ids:
+        task_ids = db.session.query(Task.id).filter(Task.project_id.in_(list(project_ids)))
+        conditions.append(AgentConflict.task_id.in_(task_ids))
+        protocol_ids = db.session.query(CollaborationProtocol.id).filter(
+            db.or_(
+                CollaborationProtocol.project_id.in_(list(project_ids)),
+                CollaborationProtocol.task_id.in_(task_ids),
+            )
+        )
+        conditions.append(AgentConflict.protocol_id.in_(protocol_ids))
+    return AgentConflict.query.filter(db.or_(*conditions))
 
 @agents_bp.route("/conflicts/sandbox-correlation", methods=["GET"])
 @unified_auth_required
@@ -65,9 +150,8 @@ def conflicts_sandbox_correlation():
 
     since = datetime.utcnow() - timedelta(days=days)
     conflicts = (
-        AgentConflict.query
+        _visible_conflicts_query(user)
         .filter(
-            AgentConflict.owner_id == user.id,
             AgentConflict.created_at >= since,
         )
         .with_entities(
@@ -175,13 +259,16 @@ _PROTOCOL_DEADLOCK_HOURS = 48
 def _detect_duplicate_claims(user, now):
     """Detect tasks with more than one active assignment (duplicate claims)."""
     conflicts = []
-    # Find task_ids with >1 active assignment
+    project_ids = user_editable_project_ids(user)
+    if not project_ids:
+        return conflicts
+    # Find task_ids with >1 active assignment in projects the user can edit
     from sqlalchemy import func
     dupes = (
         db.session.query(TaskAssignment.task_id, func.count(TaskAssignment.id).label("cnt"))
         .join(Task, TaskAssignment.task_id == Task.id)
         .filter(
-            Task.creator_id == user.id,
+            Task.project_id.in_(list(project_ids)),
             TaskAssignment.state.in_(ACTIVE_ASSIGNMENT_STATES),
         )
         .group_by(TaskAssignment.task_id)
@@ -195,7 +282,7 @@ def _detect_duplicate_claims(user, now):
         agent_ids = list({a.agent_id for a in assignments if a.agent_id})
         # Avoid duplicate conflict records for the same task
         existing = AgentConflict.query.filter_by(
-            owner_id=user.id, conflict_type=ConflictType.DUPLICATE_CLAIM,
+            conflict_type=ConflictType.DUPLICATE_CLAIM,
             task_id=task_id, status=ConflictStatus.DETECTED,
         ).first()
         if existing:
@@ -209,8 +296,10 @@ def _detect_duplicate_claims(user, now):
             if score > best_score:
                 best_score = score
                 winner = aid
+        task = db.session.get(Task, task_id)
+        conflict_owner_id = task.project.owner_id if task and task.project else user.id
         conflicts.append(AgentConflict(
-            owner_id=user.id,
+            owner_id=conflict_owner_id,
             conflict_type=ConflictType.DUPLICATE_CLAIM,
             severity=ConflictSeverity.CRITICAL,
             status=ConflictStatus.DETECTED,
@@ -230,11 +319,14 @@ def _detect_duplicate_claims(user, now):
 def _detect_assignment_stale(user, now):
     """Detect assignments whose lease has expired but state is still active."""
     conflicts = []
+    project_ids = user_editable_project_ids(user)
+    if not project_ids:
+        return conflicts
     stale = (
         TaskAssignment.query
         .join(Task, TaskAssignment.task_id == Task.id)
         .filter(
-            Task.creator_id == user.id,
+            Task.project_id.in_(list(project_ids)),
             TaskAssignment.state.in_(LEASED_EXECUTION_STATES),
             TaskAssignment.lease_expires_at.isnot(None),
             TaskAssignment.lease_expires_at < now,
@@ -243,13 +335,15 @@ def _detect_assignment_stale(user, now):
     )
     for a in stale:
         existing = AgentConflict.query.filter_by(
-            owner_id=user.id, conflict_type=ConflictType.ASSIGNMENT_STALE,
+            conflict_type=ConflictType.ASSIGNMENT_STALE,
             task_id=a.task_id, status=ConflictStatus.DETECTED,
         ).first()
         if existing:
             continue
+        task = db.session.get(Task, a.task_id)
+        conflict_owner_id = task.project.owner_id if task and task.project else user.id
         conflicts.append(AgentConflict(
-            owner_id=user.id,
+            owner_id=conflict_owner_id,
             conflict_type=ConflictType.ASSIGNMENT_STALE,
             severity=ConflictSeverity.WARNING,
             status=ConflictStatus.DETECTED,
@@ -268,20 +362,32 @@ def _detect_protocol_deadlock(user, now):
     conflicts = []
     cutoff = now - timedelta(hours=_PROTOCOL_DEADLOCK_HOURS)
     stuck = CollaborationProtocol.query.filter(
-        CollaborationProtocol.owner_id == user.id,
-        CollaborationProtocol.status.in_([ProtocolStatus.OPEN, ProtocolStatus.VOTING]),
+        CollaborationProtocol.status.in_(
+            [ProtocolStatus.OPEN.value, ProtocolStatus.VOTING.value]
+        ),
         CollaborationProtocol.created_at < cutoff,
     ).all()
     for p in stuck:
+        protocol_project = _protocol_project(p)
+        if protocol_project is not None:
+            if not user_can_edit_project(user, protocol_project):
+                continue
+        else:
+            initiator = db.session.get(Agent, p.initiator_agent_id)
+            if not user_can_write_as_agent(user, initiator):
+                continue
         existing = AgentConflict.query.filter_by(
-            owner_id=user.id, conflict_type=ConflictType.PROTOCOL_DEADLOCK,
+            conflict_type=ConflictType.PROTOCOL_DEADLOCK,
             protocol_id=p.id, status=ConflictStatus.DETECTED,
         ).first()
         if existing:
             continue
         msg_count = ProtocolMessage.query.filter_by(protocol_id=p.id).count()
+        conflict_owner_id = (
+            protocol_project.owner_id if protocol_project is not None else user.id
+        )
         conflicts.append(AgentConflict(
-            owner_id=user.id,
+            owner_id=conflict_owner_id,
             conflict_type=ConflictType.PROTOCOL_DEADLOCK,
             severity=ConflictSeverity.WARNING,
             status=ConflictStatus.DETECTED,
@@ -335,7 +441,7 @@ def scan_conflicts():
 def list_conflicts():
     """List conflicts for the current user, optionally filtered."""
     user = get_current_user()
-    q = AgentConflict.query.filter_by(owner_id=user.id)
+    q = _visible_conflicts_query(user)
     status_filter = request.args.get("status")
     if status_filter:
         try:
@@ -365,7 +471,7 @@ def get_conflict(conflict_id):
     """Get a conflict by ID."""
     user = get_current_user()
     c = AgentConflict.query.get(conflict_id)
-    if not c or c.owner_id != user.id:
+    if not c or not _can_view_conflict(user, c):
         return ApiResponse.not_found("Conflict not found").to_response()
     return ApiResponse.success({"conflict": c.to_dict()}).to_response()
 
@@ -376,7 +482,7 @@ def acknowledge_conflict(conflict_id):
     """Mark a conflict as acknowledged (seen by owner)."""
     user = get_current_user()
     c = AgentConflict.query.get(conflict_id)
-    if not c or c.owner_id != user.id:
+    if not c or not _can_view_conflict(user, c) or not _can_edit_conflict(user, c):
         return ApiResponse.not_found("Conflict not found").to_response()
     c.status = ConflictStatus.ACKNOWLEDGED
     db.session.commit()
@@ -389,7 +495,7 @@ def ignore_conflict(conflict_id):
     """Dismiss a conflict without action."""
     user = get_current_user()
     c = AgentConflict.query.get(conflict_id)
-    if not c or c.owner_id != user.id:
+    if not c or not _can_view_conflict(user, c) or not _can_edit_conflict(user, c):
         return ApiResponse.not_found("Conflict not found").to_response()
     c.status = ConflictStatus.IGNORED
     c.resolution = "Dismissed by owner"
@@ -416,7 +522,7 @@ def resolve_conflict(conflict_id):
     """
     user = get_current_user()
     c = AgentConflict.query.get(conflict_id)
-    if not c or c.owner_id != user.id:
+    if not c or not _can_view_conflict(user, c) or not _can_edit_conflict(user, c):
         return ApiResponse.not_found("Conflict not found").to_response()
     body = validate_json_request()
     strategy_str = body.get("strategy")
@@ -498,7 +604,7 @@ def resolve_conflict(conflict_id):
 def conflicts_dashboard():
     """Aggregate conflict stats for the current user."""
     user = get_current_user()
-    qs = AgentConflict.query.filter_by(owner_id=user.id)
+    qs = _visible_conflicts_query(user)
     total = qs.count()
     by_type = {}
     by_status = {}
@@ -569,7 +675,7 @@ def conflicts_by_agent():
     except (TypeError, ValueError):
         limit = 20
 
-    rows = AgentConflict.query.filter_by(owner_id=user.id).with_entities(
+    rows = _visible_conflicts_query(user).with_entities(
         AgentConflict.agent_ids, AgentConflict.status
     ).all()
     active_statuses = {ConflictStatus.DETECTED, ConflictStatus.ACKNOWLEDGED, ConflictStatus.RESOLVING}
@@ -605,7 +711,7 @@ def conflicts_strategy_stats():
     recurrence calculation (cannot be linked to a later conflict).
     """
     user = get_current_user()
-    rows = AgentConflict.query.filter_by(owner_id=user.id).filter(
+    rows = _visible_conflicts_query(user).filter(
         AgentConflict.resolution_strategy.isnot(None)
     ).with_entities(
         AgentConflict.resolution_strategy, AgentConflict.task_id
@@ -625,7 +731,7 @@ def conflicts_strategy_stats():
 
     # Recurrence: a task that had a conflict resolved with strategy S, then
     # later had *any* conflict again. Count distinct tasks per strategy.
-    all_task_conflicts = AgentConflict.query.filter_by(owner_id=user.id).filter(
+    all_task_conflicts = _visible_conflicts_query(user).filter(
         AgentConflict.task_id.isnot(None)
     ).with_entities(AgentConflict.task_id).all()
     task_conflict_count: dict = {}
@@ -674,21 +780,22 @@ def conflicts_trend():
 
     from sqlalchemy import func as sa_func
     daily_detected = (
-        db.session.query(
+        _visible_conflicts_query(user)
+        .with_entities(
             sa_func.date(AgentConflict.created_at).label("date"),
             sa_func.count(AgentConflict.id).label("detected"),
         )
-        .filter(AgentConflict.owner_id == user.id, AgentConflict.created_at >= since)
+        .filter(AgentConflict.created_at >= since)
         .group_by(sa_func.date(AgentConflict.created_at))
         .all()
     )
     daily_resolved = (
-        db.session.query(
+        _visible_conflicts_query(user)
+        .with_entities(
             sa_func.date(AgentConflict.resolved_at).label("date"),
             sa_func.count(AgentConflict.id).label("resolved"),
         )
         .filter(
-            AgentConflict.owner_id == user.id,
             AgentConflict.resolved_at.isnot(None),
             AgentConflict.resolved_at >= since,
         )
@@ -741,11 +848,13 @@ def auto_resolve_conflicts():
     db.session.flush()
 
     # Collect all DETECTED conflicts eligible for auto-resolution
-    candidates = AgentConflict.query.filter(
-        AgentConflict.owner_id == user.id,
-        AgentConflict.status == ConflictStatus.DETECTED,
-        AgentConflict.severity != ConflictSeverity.CRITICAL,
-    ).all()
+    candidates = [
+        c for c in _visible_conflicts_query(user).filter(
+            AgentConflict.status == ConflictStatus.DETECTED,
+            AgentConflict.severity != ConflictSeverity.CRITICAL,
+        ).all()
+        if _can_edit_conflict(user, c)
+    ]
 
     auto_resolved = []
     skipped = []

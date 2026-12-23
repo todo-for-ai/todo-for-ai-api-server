@@ -8,6 +8,7 @@ from flask import request
 from sqlalchemy import func
 
 from core.dashboard_cache import dashboard_cached
+from models import Project
 from ._shared import (
     agents_bp,
     ApiResponse,
@@ -28,18 +29,41 @@ from ._shared import (
     TaskAssignmentState,
     _client_ip,
     validate_json_request,
+    get_owned_agent_or_response,
+    get_user_agent_or_response,
+    accessible_user_agents,
+    accessible_user_project_ids,
+    user_can_use_agent_in_shared_project,
+    user_can_view_project,
 )
+
+
+def _is_agent_owner(user, agent):
+    return agent.owner_id == user.id or agent.creator_user_id == user.id
+
+
+def _shared_entry_filter(user, query):
+    """非 Agent 所有者只能看到共享到他有权访问项目的知识条目。"""
+    project_ids = accessible_user_project_ids(user)
+    if not project_ids:
+        return query.filter(KnowledgeEntry.id == -1)
+    return query.filter(
+        KnowledgeEntry.shared_with_project == True,
+        KnowledgeEntry.project_id.in_(list(project_ids)),
+    )
 
 @agents_bp.route("/<int:agent_id>/knowledge", methods=["GET"])
 @unified_auth_required
 def list_knowledge_entries(agent_id):
     """List knowledge entries for an Agent, with optional filters."""
     user = get_current_user()
-    agent = Agent.query.filter_by(id=agent_id, owner_id=user.id).first()
-    if not agent:
+    agent, agent_resp = get_user_agent_or_response(agent_id, user)
+    if agent_resp:
         return ApiResponse.not_found("Agent not found").to_response()
 
     query = KnowledgeEntry.query.filter_by(agent_id=agent_id, is_valid=True)
+    if not _is_agent_owner(user, agent):
+        query = _shared_entry_filter(user, query)
 
     domain = request.args.get("domain")
     if domain:
@@ -82,8 +106,8 @@ def list_knowledge_entries(agent_id):
 def create_knowledge_entry(agent_id):
     """Create a knowledge entry for an Agent."""
     user = get_current_user()
-    agent = Agent.query.filter_by(id=agent_id, owner_id=user.id).first()
-    if not agent:
+    agent, agent_resp = get_owned_agent_or_response(agent_id, user)
+    if agent_resp:
         return ApiResponse.not_found("Agent not found").to_response()
 
     data = validate_json_request()
@@ -121,18 +145,19 @@ def create_knowledge_entry(agent_id):
 def get_knowledge_entry(agent_id, entry_id):
     """Get a specific knowledge entry."""
     user = get_current_user()
+    agent, agent_resp = get_user_agent_or_response(agent_id, user)
+    if agent_resp:
+        return ApiResponse.not_found("Agent not found").to_response()
     entry = KnowledgeEntry.query.filter_by(id=entry_id, agent_id=agent_id).first()
     if not entry:
         return ApiResponse.not_found("Knowledge entry not found").to_response()
 
-    # Access control: owner or shared with project
-    agent = Agent.query.filter_by(id=agent_id).first()
-    if agent and agent.owner_id != user.id:
+    # Access control: owner/creator or shared with an accessible project
+    if not _is_agent_owner(user, agent):
         if not entry.shared_with_project or not entry.project_id:
             return ApiResponse.not_found("Knowledge entry not found").to_response()
-        # Check project membership
-        pm = ProjectMember.query.filter_by(project_id=entry.project_id, user_id=user.id).first()
-        if not pm:
+        project = db.session.get(Project, entry.project_id)
+        if not project or not user_can_view_project(user, project):
             return ApiResponse.not_found("Knowledge entry not found").to_response()
 
     # Increment access count
@@ -147,8 +172,8 @@ def get_knowledge_entry(agent_id, entry_id):
 def update_knowledge_entry(agent_id, entry_id):
     """Update a knowledge entry."""
     user = get_current_user()
-    agent = Agent.query.filter_by(id=agent_id, owner_id=user.id).first()
-    if not agent:
+    agent, agent_resp = get_owned_agent_or_response(agent_id, user)
+    if agent_resp:
         return ApiResponse.not_found("Agent not found").to_response()
 
     entry = KnowledgeEntry.query.filter_by(id=entry_id, agent_id=agent_id).first()
@@ -184,8 +209,8 @@ def update_knowledge_entry(agent_id, entry_id):
 def delete_knowledge_entry(agent_id, entry_id):
     """Delete (invalidate) a knowledge entry."""
     user = get_current_user()
-    agent = Agent.query.filter_by(id=agent_id, owner_id=user.id).first()
-    if not agent:
+    agent, agent_resp = get_owned_agent_or_response(agent_id, user)
+    if agent_resp:
         return ApiResponse.not_found("Agent not found").to_response()
 
     entry = KnowledgeEntry.query.filter_by(id=entry_id, agent_id=agent_id).first()
@@ -203,12 +228,11 @@ def delete_knowledge_entry(agent_id, entry_id):
 def search_knowledge(agent_id):
     """Search knowledge entries by query string, domain, or tags."""
     user = get_current_user()
-    agent = Agent.query.filter_by(id=agent_id).first()
-    if not agent:
+    agent, agent_resp = get_user_agent_or_response(agent_id, user)
+    if agent_resp:
         return ApiResponse.not_found("Agent not found").to_response()
 
-    # Access control: must be owner or shared project member
-    if agent.owner_id != user.id:
+    if not _is_agent_owner(user, agent) and not user_can_use_agent_in_shared_project(user, agent):
         return ApiResponse.error("Access denied", 403).to_response()
 
     q = request.args.get("q", "").strip()
@@ -218,6 +242,8 @@ def search_knowledge(agent_id):
     entry_type = request.args.get("entry_type")
 
     query = KnowledgeEntry.query.filter_by(agent_id=agent_id, is_valid=True)
+    if not _is_agent_owner(user, agent):
+        query = _shared_entry_filter(user, query)
 
     if domain:
         query = query.filter_by(domain=domain)
@@ -245,7 +271,7 @@ def search_knowledge(agent_id):
 def list_shared_knowledge():
     """List knowledge entries shared with projects the user is a member of."""
     user = get_current_user()
-    project_ids = [pm.project_id for pm in ProjectMember.query.filter_by(user_id=user.id).all()]
+    project_ids = list(accessible_user_project_ids(user))
 
     if not project_ids:
         return ApiResponse.success([]).to_response()
@@ -289,8 +315,8 @@ def auto_extract_knowledge(agent_id):
     entries from task summaries and results.
     """
     user = get_current_user()
-    agent = Agent.query.filter_by(id=agent_id, owner_id=user.id).first()
-    if not agent:
+    agent, agent_resp = get_owned_agent_or_response(agent_id, user)
+    if agent_resp:
         return ApiResponse.not_found("Agent not found").to_response()
 
     data = validate_json_request() or {}
@@ -382,12 +408,21 @@ def knowledge_propagation_network():
 
     from models.agent import AgentExperience
     since = datetime.utcnow() - timedelta(days=days)
+    visible_agents = accessible_user_agents(user)
+    visible_agent_ids = [a.id for a in visible_agents]
+    if not visible_agent_ids:
+        return ApiResponse.success({
+            "nodes": [],
+            "edges": [],
+            "days": days,
+            "total_shared_experiences": 0,
+            "total_reuses": 0,
+        }).to_response()
 
     shared = (
         AgentExperience.query
-        .join(Agent, AgentExperience.agent_id == Agent.id)
         .filter(
-            Agent.owner_id == user.id,
+            AgentExperience.agent_id.in_(visible_agent_ids),
             AgentExperience.is_shared == True,
             AgentExperience.created_at >= since,
         )
@@ -408,8 +443,7 @@ def knowledge_propagation_network():
         c["reuses"] += reused or 0
         c["exps"] += 1
 
-    all_agents = Agent.query.filter_by(owner_id=user.id).all()
-    agent_names = {a.id: (a.name or f"Agent#{a.id}") for a in all_agents}
+    agent_names = {a.id: (a.name or f"Agent#{a.id}") for a in visible_agents}
 
     nodes = []
     for src_id, c in sorted(source_contrib.items(), key=lambda kv: kv[1]["reuses"], reverse=True)[:limit]:

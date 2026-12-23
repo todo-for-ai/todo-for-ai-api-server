@@ -10,6 +10,8 @@ from sqlalchemy import func
 from core.dashboard_cache import dashboard_cached
 from ._shared import (
     agents_bp,
+    Project,
+    Task,
     ApiResponse,
     get_current_user,
     unified_auth_required,
@@ -30,19 +32,96 @@ from ._shared import (
     Notification,
     notify_sse,
     validate_json_request,
+    get_owned_agent_or_response,
+    get_user_agent_or_response,
+    get_writable_agent_or_response,
+    accessible_user_agents,
+    accessible_user_project_ids,
+    agent_can_access_project,
+    agent_can_edit_project,
+    user_can_edit_project,
+    user_can_view_project,
+    user_editable_project_ids,
 )
+
+
+def _protocol_project(protocol):
+    if protocol.project_id:
+        return db.session.get(Project, protocol.project_id)
+    if protocol.task_id:
+        task = db.session.get(Task, protocol.task_id)
+        return task.project if task else None
+    return None
+
+
+def _can_write_as_agent(user, agent):
+    if agent is None:
+        return False
+    if agent.owner_id == user.id or agent.creator_user_id == user.id:
+        return True
+    project_ids = user_editable_project_ids(user)
+    if not project_ids:
+        return False
+    return any(
+        agent_can_edit_project(agent, project)
+        for project in Project.query.filter(Project.id.in_(list(project_ids))).all()
+    )
+
+
+def _can_view_protocol(user, protocol):
+    project = _protocol_project(protocol)
+    if project is not None:
+        return user_can_view_project(user, project)
+    initiator = db.session.get(Agent, protocol.initiator_agent_id)
+    if initiator is None:
+        return False
+    return _can_write_as_agent(user, initiator) or any(
+        agent_can_access_project(initiator, project)
+        for project in Project.query.filter(
+            Project.id.in_(list(accessible_user_project_ids(user)))
+        ).all()
+    )
+
+
+def _can_edit_protocol(user, protocol):
+    project = _protocol_project(protocol)
+    if project is not None:
+        return user_can_edit_project(user, project)
+    initiator = db.session.get(Agent, protocol.initiator_agent_id)
+    return _can_write_as_agent(user, initiator)
+
+
+def _visible_protocols_query(user):
+    """当前用户可见的协议：所属项目/任务的可见范围或自身 Agent 发起。"""
+    project_ids = accessible_user_project_ids(user)
+    visible_agent_ids = [a.id for a in accessible_user_agents(user)]
+    conditions = []
+    if project_ids:
+        conditions.append(CollaborationProtocol.project_id.in_(list(project_ids)))
+        conditions.append(CollaborationProtocol.task_id.in_(
+            db.session.query(Task.id).filter(Task.project_id.in_(list(project_ids)))
+        ))
+    if visible_agent_ids:
+        conditions.append(CollaborationProtocol.initiator_agent_id.in_(visible_agent_ids))
+    query = CollaborationProtocol.query
+    if not conditions:
+        return query.filter(CollaborationProtocol.id == -1)
+    return query.filter(db.or_(*conditions))
 
 @agents_bp.route("/protocols", methods=["GET"])
 @unified_auth_required
 def list_protocols():
     """List collaboration protocols with optional filters."""
     user = get_current_user()
-    query = CollaborationProtocol.query
+    query = _visible_protocols_query(user)
 
     # Filter by project
     project_id = request.args.get("project_id", type=int)
     if project_id:
-        query = query.filter_by(project_id=project_id)
+        if project_id not in accessible_user_project_ids(user):
+            query = query.filter(CollaborationProtocol.id == -1)
+        else:
+            query = query.filter_by(project_id=project_id)
 
     # Filter by status
     status = request.args.get("status")
@@ -58,18 +137,6 @@ def list_protocols():
     initiator_id = request.args.get("initiator_agent_id", type=int)
     if initiator_id:
         query = query.filter_by(initiator_agent_id=initiator_id)
-
-    # Only show protocols for agents owned by this user
-    agent_ids = [a.id for a in Agent.query.filter_by(owner_id=user.id).all()]
-    if agent_ids:
-        query = query.filter(
-            db.or_(
-                CollaborationProtocol.initiator_agent_id.in_(agent_ids),
-                CollaborationProtocol.project_id.in_(
-                    [pm.project_id for pm in ProjectMember.query.filter_by(user_id=user.id).all()]
-                ),
-            )
-        )
 
     query = query.order_by(CollaborationProtocol.created_at.desc())
     page, per_page = get_pagination_args(default_per_page=30)
@@ -95,10 +162,30 @@ def create_protocol():
     if not initiator_agent_id:
         return ApiResponse.error("initiator_agent_id is required", 400).to_response()
 
-    # Verify the initiator agent belongs to this user
-    agent = Agent.query.filter_by(id=initiator_agent_id, owner_id=user.id).first()
-    if not agent:
+    # Verify the initiator agent is usable (owner/creator or shared project editor)
+    agent, agent_resp = get_writable_agent_or_response(initiator_agent_id, user)
+    if agent_resp:
         return ApiResponse.error("Initiator agent not found or not owned by you", 400).to_response()
+
+    # Validate project/task scope and Agent authorization within that project
+    task_id = data.get("task_id")
+    project_id = data.get("project_id")
+    scoped_project = None
+    if task_id:
+        task = db.session.get(Task, task_id)
+        if not task or not user_can_view_project(user, task.project):
+            return ApiResponse.error("Task not found or access denied", 400).to_response()
+        scoped_project = task.project
+        project_id = project_id or task.project_id
+    if project_id:
+        scoped_project = db.session.get(Project, project_id)
+        if not scoped_project or not user_can_view_project(user, scoped_project):
+            return ApiResponse.error("Project not found or access denied", 400).to_response()
+    if scoped_project is not None and (
+        not user_can_edit_project(user, scoped_project)
+        or not agent_can_edit_project(agent, scoped_project)
+    ):
+        return ApiResponse.error("Agent is not authorized for the protocol project", 400).to_response()
 
     deadline = None
     if data.get("deadline"):
@@ -114,8 +201,8 @@ def create_protocol():
         description=data.get("description", ""),
         initiator_agent_id=initiator_agent_id,
         channel_id=data.get("channel_id"),
-        project_id=data.get("project_id"),
-        task_id=data.get("task_id"),
+        project_id=project_id,
+        task_id=task_id,
         config=data.get("config", {}),
         deadline=deadline,
     )
@@ -142,8 +229,9 @@ def create_protocol():
 @unified_auth_required
 def get_protocol(protocol_id):
     """Get a protocol with its messages."""
+    user = get_current_user()
     protocol = CollaborationProtocol.query.get(protocol_id)
-    if not protocol:
+    if not protocol or not _can_view_protocol(user, protocol):
         return ApiResponse.not_found("Protocol not found").to_response()
 
     return ApiResponse.success(protocol.to_dict(include_messages=True)).to_response()
@@ -155,7 +243,7 @@ def respond_to_protocol(protocol_id):
     """Respond to a protocol (vote, bid, accept, reject, counter-proposal, comment)."""
     user = get_current_user()
     protocol = CollaborationProtocol.query.get(protocol_id)
-    if not protocol:
+    if not protocol or not _can_view_protocol(user, protocol):
         return ApiResponse.not_found("Protocol not found").to_response()
 
     if protocol.status not in (ProtocolStatus.OPEN.value, ProtocolStatus.VOTING.value):
@@ -172,10 +260,16 @@ def respond_to_protocol(protocol_id):
     if not agent_id:
         return ApiResponse.error("agent_id is required", 400).to_response()
 
-    # Verify agent ownership
-    agent = Agent.query.filter_by(id=agent_id, owner_id=user.id).first()
-    if not agent:
+    # Verify the agent can respond (owner/creator or shared project editor)
+    agent, agent_resp = get_writable_agent_or_response(agent_id, user)
+    if agent_resp:
         return ApiResponse.error("Agent not found or not owned by you", 400).to_response()
+    scoped_project = _protocol_project(protocol)
+    if scoped_project is not None and (
+        not user_can_edit_project(user, scoped_project)
+        or not agent_can_edit_project(agent, scoped_project)
+    ):
+        return ApiResponse.error("Agent is not authorized for the protocol project", 400).to_response()
 
     message_type = (data.get("message_type") or "").strip()
     valid_types = ["vote", "bid", "accept", "reject", "comment", "counter_proposal"]
@@ -203,8 +297,10 @@ def resolve_protocol(protocol_id):
     """Manually resolve a protocol (force accept/reject/cancel)."""
     user = get_current_user()
     protocol = CollaborationProtocol.query.get(protocol_id)
-    if not protocol:
+    if not protocol or not _can_view_protocol(user, protocol):
         return ApiResponse.not_found("Protocol not found").to_response()
+    if not _can_edit_protocol(user, protocol):
+        return ApiResponse.error("Permission denied", 403).to_response()
 
     data = validate_json_request()
     resolution = (data.get("resolution") or "").strip()
@@ -233,20 +329,16 @@ def protocol_analytics():
     days = args.get("days", 30, type=int)
     since = datetime.utcnow() - timedelta(days=max(1, min(days, 365)))
 
-    # Get user's protocols (via initiator agent ownership)
-    user_agent_ids = [a.id for a in Agent.query.filter_by(owner_id=user.id).all()]
-    if not user_agent_ids:
+    protocols = _visible_protocols_query(user).filter(
+        CollaborationProtocol.created_at >= since,
+    ).all()
+    if not protocols:
         return ApiResponse.success({
             "total_protocols": 0,
             "by_type": {},
             "by_status": {},
             "resolution_rate": 0,
         }).to_response()
-
-    protocols = CollaborationProtocol.query.filter(
-        CollaborationProtocol.initiator_agent_id.in_(user_agent_ids),
-        CollaborationProtocol.created_at >= since,
-    ).all()
 
     by_type = {}
     by_status = {}
@@ -304,7 +396,7 @@ def add_deliberation_message(protocol_id):
     """
     user = get_current_user()
     protocol = CollaborationProtocol.query.get(protocol_id)
-    if not protocol:
+    if not protocol or not _can_view_protocol(user, protocol):
         return ApiResponse.not_found("Protocol not found").to_response()
 
     if protocol.protocol_type != ProtocolType.DELIBERATION.value:
@@ -319,10 +411,16 @@ def add_deliberation_message(protocol_id):
     if message_type not in ("comment", "argument", "evidence"):
         return ApiResponse.error("message_type must be comment, argument, or evidence").to_response()
 
-    # Verify agent ownership
-    agent = Agent.query.filter_by(id=agent_id, owner_id=user.id).first()
-    if not agent:
+    # Verify the agent can deliberate (owner/creator or shared project editor)
+    agent, agent_resp = get_writable_agent_or_response(agent_id, user)
+    if agent_resp:
         return ApiResponse.not_found("Agent not found").to_response()
+    scoped_project = _protocol_project(protocol)
+    if scoped_project is not None and (
+        not user_can_edit_project(user, scoped_project)
+        or not agent_can_edit_project(agent, scoped_project)
+    ):
+        return ApiResponse.error("Agent is not authorized for the protocol project", 403).to_response()
 
     msg = ProtocolMessage.create(
         protocol_id=protocol_id,
@@ -337,7 +435,7 @@ def add_deliberation_message(protocol_id):
     _try_resolve_protocol(protocol)
     db.session.commit()
 
-    notify_sse("protocol_deliberation", {
+    notify_sse(user.id, "protocol_deliberation", {
         "protocol_id": protocol_id,
         "agent_id": agent_id,
         "message_type": message_type,
@@ -543,20 +641,17 @@ def protocol_decision_latency():
         days = 30
 
     from models.agent import CollaborationProtocol
-    user_agent_ids = [a.id for a in Agent.query.filter_by(owner_id=user.id).all()]
-    if not user_agent_ids:
-        return ApiResponse.success({"types": [], "days": days, "total": 0}).to_response()
-
     since = datetime.utcnow() - timedelta(days=days)
     protocols = (
-        CollaborationProtocol.query
+        _visible_protocols_query(user)
         .filter(
-            CollaborationProtocol.initiator_agent_id.in_(user_agent_ids),
             CollaborationProtocol.created_at >= since,
             CollaborationProtocol.resolved_at.isnot(None),
         )
         .all()
     )
+    if not protocols:
+        return ApiResponse.success({"types": [], "days": days, "total": 0}).to_response()
 
     by_type = {}
     for p in protocols:

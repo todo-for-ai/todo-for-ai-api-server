@@ -26,9 +26,12 @@ from ._shared import (
     Agent,
     AuditLog,
     Project,
+    Task,
+    CollaborationProtocol,
     AgentConflict,
     AgentSandbox,
     SandboxViolation,
+    accessible_user_project_ids,
 )
 
 
@@ -119,8 +122,22 @@ def _collect_security_events(user, args):
                       "execution_id": v.execution_id, "sandbox_id": v.sandbox_id},
         })
 
-    # 2. Agent conflicts
-    cq = AgentConflict.query.filter_by(owner_id=user.id)
+    # 2. Agent conflicts（本人 + 可访问共享项目内任务/协议相关冲突）
+    visible_project_ids = accessible_user_project_ids(user)
+    conflict_conditions = [AgentConflict.owner_id == user.id]
+    if visible_project_ids:
+        visible_task_ids = db.session.query(Task.id).filter(
+            Task.project_id.in_(list(visible_project_ids))
+        )
+        conflict_conditions.append(AgentConflict.task_id.in_(visible_task_ids))
+        visible_protocol_ids = db.session.query(CollaborationProtocol.id).filter(
+            db.or_(
+                CollaborationProtocol.project_id.in_(list(visible_project_ids)),
+                CollaborationProtocol.task_id.in_(visible_task_ids),
+            )
+        )
+        conflict_conditions.append(AgentConflict.protocol_id.in_(visible_protocol_ids))
+    cq = AgentConflict.query.filter(db.or_(*conflict_conditions))
     if agent_filter:
         # agent_ids is a JSON list; filter in Python after fetch for portability
         pass
@@ -157,7 +174,7 @@ def _collect_security_events(user, args):
     aq = AuditLog.query.filter(
         or_(
             AuditLog.actor_user_id == user.id,
-            AuditLog.project_id.in_([p.id for p in Project.query.filter_by(owner_id=user.id).all()]),
+            AuditLog.project_id.in_(list(accessible_user_project_ids(user))),
         )
     )
     # Prefix filtering (SQLAlchemy .op or startswith depending on dialect; use Python-side for portability)

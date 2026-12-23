@@ -44,6 +44,10 @@ PROJECT_MANAGE_ROLES = {
     ProjectMemberRole.ADMIN,
     ProjectMemberRole.MAINTAINER,
 }
+PROJECT_ADMIN_ROLES = {
+    ProjectMemberRole.OWNER,
+    ProjectMemberRole.ADMIN,
+}
 
 
 def _coerce_project(project) -> Optional[Project]:
@@ -105,6 +109,11 @@ def user_can_manage_project(user, project) -> bool:
 
 def user_can_admin_project(user, project) -> bool:
     return get_user_project_role(user, project) == ProjectMemberRole.OWNER
+
+
+def user_is_project_admin(user, project) -> bool:
+    """OWNER 或 ADMIN 角色（用于成员管理、跨项目授权等管理动作）。"""
+    return get_user_project_role(user, project) in PROJECT_ADMIN_ROLES
 
 
 def user_id_can_view_project(user_id, project) -> bool:
@@ -230,6 +239,19 @@ def validate_project_participants(project, participants: Iterable) -> Optional[s
     return None
 
 
+def user_editable_project_ids(user) -> set:
+    """用户可写（owner 或 ACTIVE member+ 角色）的项目 ID 集合。"""
+    if user is None:
+        return set()
+    owned = db.session.query(Project.id).filter(Project.owner_id == user.id).all()
+    member_rows = db.session.query(ProjectMember.project_id).filter(
+        ProjectMember.user_id == user.id,
+        ProjectMember.status == ProjectMemberStatus.ACTIVE,
+        ProjectMember.role.in_(PROJECT_EDIT_ROLES),
+    ).all()
+    return {int(row[0]) for row in owned} | {int(row[0]) for row in member_rows}
+
+
 def accessible_user_project_ids(user) -> set:
     if user is None:
         return set()
@@ -239,6 +261,82 @@ def accessible_user_project_ids(user) -> set:
         ProjectMember.status == ProjectMemberStatus.ACTIVE,
     ).all()
     return {int(row[0]) for row in owned} | {int(row[0]) for row in member_rows}
+
+
+def _project_participant_user_ids(project) -> set:
+    ids = set()
+    if project.owner_id:
+        ids.add(int(project.owner_id))
+    rows = db.session.query(ProjectMember.user_id).filter(
+        ProjectMember.project_id == project.id,
+        ProjectMember.status == ProjectMemberStatus.ACTIVE,
+    ).all()
+    ids.update(int(row[0]) for row in rows if row[0] is not None)
+    return ids
+
+
+def list_project_agents(project, require_edit=True):
+    """列出可参与该项目的 ACTIVE Agent（工作区 Agent + 成员名下 Agent）。
+
+    ``require_edit=True`` 时只保留可对该项目写入的 Agent（排除 Viewer 名下只读
+    Agent）；``False`` 时包含所有可访问项目的 Agent。
+    """
+    project = _coerce_project(project)
+    if project is None:
+        return []
+    candidate_ids = set()
+    if project.organization_id is not None:
+        rows = db.session.query(Agent.id).filter(
+            Agent.workspace_id == project.organization_id,
+            Agent.status == AgentStatus.ACTIVE,
+        ).all()
+        candidate_ids.update(int(row[0]) for row in rows)
+    user_ids = _project_participant_user_ids(project)
+    if user_ids:
+        rows = db.session.query(Agent.id).filter(
+            Agent.status == AgentStatus.ACTIVE,
+            db.or_(Agent.owner_id.in_(user_ids), Agent.creator_user_id.in_(user_ids)),
+        ).all()
+        candidate_ids.update(int(row[0]) for row in rows)
+    if not candidate_ids:
+        return []
+    checker = agent_can_edit_project if require_edit else agent_can_access_project
+    agents = Agent.query.filter(Agent.id.in_(list(candidate_ids))).all()
+    return [agent for agent in agents if checker(agent, project)]
+
+
+def accessible_user_agents(user):
+    """用户可查看/使用的 Agent：本人创建/拥有，或获授权访问其可访问项目。"""
+    if user is None:
+        return []
+    own = Agent.query.filter(
+        db.or_(
+            Agent.owner_id == user.id,
+            Agent.creator_user_id == user.id,
+        )
+    ).all()
+    by_id = {agent.id: agent for agent in own}
+    project_ids = accessible_user_project_ids(user)
+    if not project_ids:
+        return list(by_id.values())
+    projects = Project.query.filter(Project.id.in_(list(project_ids))).all()
+    for project in projects:
+        for agent in list_project_agents(project, require_edit=False):
+            by_id.setdefault(agent.id, agent)
+    return list(by_id.values())
+
+
+def user_can_write_as_agent(user, agent) -> bool:
+    """用户是否能代表该 Agent 发起写操作（本人所有/创建，或在可编辑共享项目获授权）。"""
+    if user is None or agent is None:
+        return False
+    if agent.owner_id == user.id or agent.creator_user_id == user.id:
+        return True
+    project_ids = user_editable_project_ids(user)
+    if not project_ids:
+        return False
+    projects = Project.query.filter(Project.id.in_(list(project_ids))).all()
+    return any(agent_can_edit_project(agent, project) for project in projects)
 
 
 def user_can_use_agent_in_shared_project(user, agent) -> bool:

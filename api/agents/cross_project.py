@@ -41,6 +41,12 @@ from ._shared import (
     expire_stale_assignments_for_task,
     find_active_assignment,
     _score_task_with_caps,
+    get_user_agent_or_response,
+    get_owned_agent_or_response,
+    get_writable_agent_or_response,
+    accessible_user_project_ids,
+    user_can_view_project,
+    user_is_project_admin,
 )
 
 
@@ -64,9 +70,11 @@ def authorize_cross_project_agent():
     if not agent_id or not project_id:
         return ApiResponse.error("agent_id and project_id are required").to_response()
 
-    # Verify agent exists and user owns it
-    agent = Agent.query.filter_by(id=agent_id, owner_id=user.id).first()
-    if not agent:
+    # Agent 必须归当前用户所有/创建，或当前用户可在共享项目中代表其操作
+    agent = db.session.get(Agent, agent_id)
+    if not agent or not (
+        agent.owner_id == user.id or agent.creator_user_id == user.id
+    ):
         return ApiResponse.not_found("Agent not found or not owned by you").to_response()
 
     # Verify project exists and user has admin access
@@ -74,8 +82,7 @@ def authorize_cross_project_agent():
     if not project:
         return ApiResponse.not_found("Project not found").to_response()
 
-    user_role = ProjectMember.get_role(project_id, user.id)
-    if user_role not in (ProjectRole.OWNER, ProjectRole.ADMIN):
+    if not user_is_project_admin(user, project):
         return ApiResponse.error("You must be ADMIN or OWNER of the target project").to_response()
 
     # Check if already authorized
@@ -105,11 +112,12 @@ def authorize_cross_project_agent():
     )
     db.session.commit()
 
-    notify_sse("cross_project_authorized", {
+    _queue_sse(user.id, "cross_project_authorized", {
         "agent_id": agent_id,
         "project_id": project_id,
         "role_in_project": auth.role_in_project,
     })
+    flush_sse_notifications()
     return ApiResponse.success(auth.to_dict(), "Agent authorized for cross-project access").to_response()
 
 
@@ -132,10 +140,13 @@ def revoke_cross_project_agent():
         return ApiResponse.not_found("Cross-project authorization not found").to_response()
 
     # Verify user is the agent owner or project admin
-    agent = Agent.query.filter_by(id=agent_id, owner_id=user.id).first()
-    if not agent:
-        user_role = ProjectMember.get_role(project_id, user.id)
-        if user_role not in (ProjectRole.OWNER, ProjectRole.ADMIN):
+    agent = db.session.get(Agent, agent_id)
+    owns_agent = bool(
+        agent and (agent.owner_id == user.id or agent.creator_user_id == user.id)
+    )
+    if not owns_agent:
+        project = Project.query.get(project_id)
+        if not project or not user_is_project_admin(user, project):
             return ApiResponse.error("Not authorized to revoke this access").to_response()
 
     auth.is_active = False
@@ -148,8 +159,18 @@ def revoke_cross_project_agent():
 def list_agent_cross_projects(agent_id):
     """List all projects an Agent is authorized to work in."""
     user = get_current_user()
-    agent = Agent.query.filter_by(id=agent_id, owner_id=user.id).first()
+    agent = db.session.get(Agent, agent_id)
     if not agent:
+        return ApiResponse.not_found("Agent not found").to_response()
+    if not (
+        agent.owner_id == user.id
+        or agent.creator_user_id == user.id
+        or any(
+            user_can_view_project(user, Project.query.get(a.project_id))
+            for a in CrossProjectAgent.get_active_for_agent(agent_id)
+            if Project.query.get(a.project_id) is not None
+        )
+    ):
         return ApiResponse.not_found("Agent not found").to_response()
 
     authorizations = CrossProjectAgent.get_active_for_agent(agent_id)
@@ -169,8 +190,7 @@ def list_project_external_agents(project_id):
         return ApiResponse.not_found("Project not found").to_response()
 
     # Verify user has access to the project
-    user_role = ProjectMember.get_role(project_id, user.id)
-    if not user_role and project.owner_id != user.id:
+    if not user_can_view_project(user, project):
         return ApiResponse.error("Access denied").to_response()
 
     authorizations = CrossProjectAgent.get_active_for_project(project_id)
@@ -197,19 +217,7 @@ def discover_cross_project_agents():
     args = get_request_args()
 
     # Get all projects the user has access to
-    from models import ProjectMemberStatus
-    user_projects = ProjectMember.query.filter_by(
-        user_id=user.id,
-        status=ProjectMemberStatus.ACTIVE,
-    ).with_entities(
-        ProjectMember.project_id
-    ).all()
-    owned_projects = Project.query.filter_by(owner_id=user.id).with_entities(
-        Project.id
-    ).all()
-    project_ids = list(set(
-        [p.project_id for p in user_projects] + [p.id for p in owned_projects]
-    ))
+    project_ids = accessible_user_project_ids(user)
 
     if not project_ids:
         return ApiResponse.success([], "No projects found").to_response()
@@ -259,19 +267,7 @@ def find_capable_agents_cross_project():
         return ApiResponse.error("No valid capabilities provided").to_response()
 
     # Get accessible project IDs
-    from models import ProjectMemberStatus
-    user_projects = ProjectMember.query.filter_by(
-        user_id=user.id,
-        status=ProjectMemberStatus.ACTIVE,
-    ).with_entities(
-        ProjectMember.project_id
-    ).all()
-    owned_projects = Project.query.filter_by(owner_id=user.id).with_entities(
-        Project.id
-    ).all()
-    project_ids = list(set(
-        [p.project_id for p in user_projects] + [p.id for p in owned_projects]
-    ))
+    project_ids = accessible_user_project_ids(user)
 
     # Filter by specific project if requested
     # get_request_args 返回普通 dict，带 type= 的过滤须走 request.args
@@ -351,9 +347,9 @@ def suggest_capability_adaptation(agent_id):
     Returns suggested additions and removals based on success/failure patterns.
     """
     user = get_current_user()
-    agent = Agent.query.filter_by(id=agent_id, owner_id=user.id).first()
-    if not agent:
-        return ApiResponse.not_found("Agent not found").to_response()
+    agent, agent_resp = get_user_agent_or_response(agent_id, user)
+    if agent_resp:
+        return agent_resp
 
     suggestions = agent.adapt_capabilities_from_experiences()
     return ApiResponse.success(suggestions, "Capability adaptation suggestions").to_response()
@@ -367,9 +363,9 @@ def apply_capability_adaptation(agent_id):
     Accepts lists of capabilities to add and/or remove.
     """
     user = get_current_user()
-    agent = Agent.query.filter_by(id=agent_id, owner_id=user.id).first()
-    if not agent:
-        return ApiResponse.not_found("Agent not found").to_response()
+    agent, agent_resp = get_owned_agent_or_response(agent_id, user)
+    if agent_resp:
+        return agent_resp
 
     data = validate_json_request()
     additions = data.get("additions", [])
@@ -397,11 +393,12 @@ def apply_capability_adaptation(agent_id):
     )
     db.session.commit()
 
-    notify_sse("agent_capabilities_adapted", {
+    _queue_sse(user.id, "agent_capabilities_adapted", {
         "agent_id": agent_id,
         "additions": additions,
         "removals": removals,
     })
+    flush_sse_notifications()
 
     return ApiResponse.success({
         "old_capabilities": old_caps,
@@ -424,9 +421,9 @@ def find_cross_project_tasks(agent_id):
     authorized projects, scored by capability match.
     """
     user = get_current_user()
-    agent = Agent.query.filter_by(id=agent_id, owner_id=user.id).first()
-    if not agent:
-        return ApiResponse.not_found("Agent not found").to_response()
+    agent, agent_resp = get_user_agent_or_response(agent_id, user)
+    if agent_resp:
+        return agent_resp
 
     args = get_request_args()
     limit = args.get("limit", 20, type=int)
@@ -487,9 +484,9 @@ def claim_cross_project_task(agent_id, task_id):
     then assigns the task with cross-project context.
     """
     user = get_current_user()
-    agent = Agent.query.filter_by(id=agent_id, owner_id=user.id).first()
-    if not agent:
-        return ApiResponse.not_found("Agent not found").to_response()
+    agent, agent_resp = get_writable_agent_or_response(agent_id, user)
+    if agent_resp:
+        return agent_resp
 
     task = Task.query.get(task_id)
     if not task:
@@ -556,13 +553,14 @@ def claim_cross_project_task(agent_id, task_id):
     )
     db.session.commit()
 
-    notify_sse("task_assigned", {
+    _queue_sse(user.id, "task_assigned", {
         "task_id": task_id,
         "agent_id": agent_id,
         "assignment_id": assignment.id,
         "project_id": task.project_id,
         "cross_project": True,
     })
+    flush_sse_notifications()
 
     return ApiResponse.success({
         "assignment": assignment.to_dict(),
@@ -591,12 +589,15 @@ def cross_project_efficiency():
 
     since = datetime.utcnow() - timedelta(days=days)
 
+    admin_project_ids = [
+        pid for pid in accessible_user_project_ids(user)
+        if user_is_project_admin(user, db.session.get(Project, pid))
+    ]
     authorizations = (
         CrossProjectAgent.query
-        .join(Project, CrossProjectAgent.project_id == Project.id)
-        .filter(Project.owner_id == user.id)
+        .filter(CrossProjectAgent.project_id.in_(admin_project_ids))
         .all()
-    )
+    ) if admin_project_ids else []
 
     if not authorizations:
         return ApiResponse.success({

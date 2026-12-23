@@ -10,6 +10,9 @@ from sqlalchemy import func
 from ._shared import (
     agents_bp,
     get_owned_agent_or_response,
+    get_user_agent_or_response,
+    get_writable_agent_or_response,
+    agent_can_edit_project,
     AgentKind,
     DISPATCH_PREVIEW_CANDIDATE_LIMIT,
     Notification,
@@ -56,7 +59,7 @@ def get_dispatch_policy(agent_id):
     """Return the reusable dispatch policy stored on a coordinator Agent."""
     try:
         current_user = get_current_user()
-        coordinator, response = get_owned_agent_or_response(agent_id, current_user)
+        coordinator, response = get_user_agent_or_response(agent_id, current_user)
         if response:
             return response
 
@@ -79,7 +82,7 @@ def update_dispatch_policy(agent_id):
     """Persist default task-distribution rules for a coordinator Agent."""
     try:
         current_user = get_current_user()
-        coordinator, response = get_owned_agent_or_response(agent_id, current_user)
+        coordinator, response = get_writable_agent_or_response(agent_id, current_user)
         if response:
             return response
 
@@ -134,7 +137,7 @@ def preview_dispatch_tasks(agent_id):
     """Dry-run coordinator dispatch without creating assignments or runs."""
     try:
         current_user = get_current_user()
-        coordinator, response = get_owned_agent_or_response(agent_id, current_user)
+        coordinator, response = get_writable_agent_or_response(agent_id, current_user)
         if response:
             return response
 
@@ -154,7 +157,10 @@ def preview_dispatch_tasks(agent_id):
         workers = find_available_worker_agents(
             current_user, coordinator, candidate_agent_ids=candidate_agent_ids, include_self=include_self
         )
-        tasks = collect_claimable_tasks(current_user, project_id=project_id)
+        tasks = [
+            t for t in collect_claimable_tasks(current_user, project_id=project_id)
+            if agent_can_edit_project(coordinator, t.project)
+        ]
 
         result = {
             "coordinator": coordinator.to_dict(include_stats=True),
@@ -184,6 +190,8 @@ def preview_dispatch_tasks(agent_id):
             task_candidates = []
             all_scores = []
             for worker in workers:
+                if not agent_can_edit_project(worker, task.project):
+                    continue
                 match = (
                     score_task_for_agent(task, worker)
                     if match_capabilities
@@ -286,7 +294,7 @@ def dispatch_tasks(agent_id):
     """
     try:
         current_user = get_current_user()
-        coordinator, response = get_owned_agent_or_response(agent_id, current_user)
+        coordinator, response = get_writable_agent_or_response(agent_id, current_user)
         if response:
             return response
 
@@ -309,7 +317,10 @@ def dispatch_tasks(agent_id):
         workers = find_available_worker_agents(
             current_user, coordinator, candidate_agent_ids=candidate_agent_ids, include_self=include_self
         )
-        tasks = collect_claimable_tasks(current_user, project_id=project_id)
+        tasks = [
+            t for t in collect_claimable_tasks(current_user, project_id=project_id)
+            if agent_can_edit_project(coordinator, t.project)
+        ]
 
         result = {
             "coordinator": coordinator.to_dict(include_stats=True),
@@ -332,6 +343,8 @@ def dispatch_tasks(agent_id):
         scored = []
         for task in tasks:
             for worker in workers:
+                if not agent_can_edit_project(worker, task.project):
+                    continue
                 match = (
                     score_task_for_agent(task, worker)
                     if match_capabilities
