@@ -214,7 +214,6 @@ def discover_cross_project_agents():
     agents authorized for the user's projects.
     """
     user = get_current_user()
-    args = get_request_args()
 
     # Get all projects the user has access to
     project_ids = accessible_user_project_ids(user)
@@ -229,7 +228,7 @@ def discover_cross_project_agents():
     )
 
     # Optional capability filter
-    capability = args.get("capability")
+    capability = request.args.get("capability")
     if capability:
         query = query.join(Agent, CrossProjectAgent.agent_id == Agent.id).filter(
             Agent.capabilities.contains([capability])
@@ -256,9 +255,8 @@ def find_capable_agents_cross_project():
     Query params: capabilities (comma-separated), project_id (optional filter)
     """
     user = get_current_user()
-    args = get_request_args()
 
-    capabilities_str = args.get("capabilities", "")
+    capabilities_str = request.args.get("capabilities", "")
     if not capabilities_str:
         return ApiResponse.error("capabilities parameter is required").to_response()
 
@@ -425,8 +423,7 @@ def find_cross_project_tasks(agent_id):
     if agent_resp:
         return agent_resp
 
-    args = get_request_args()
-    limit = args.get("limit", 20, type=int)
+    limit = request.args.get("limit", 20, type=int) or 20
 
     # Get cross-project authorizations
     cross_auths = CrossProjectAgent.get_active_for_agent(agent.id)
