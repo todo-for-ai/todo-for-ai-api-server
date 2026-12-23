@@ -490,21 +490,29 @@ def get_activity_summary():
 
 
 def _get_consecutive_active_days(user_id):
-    """计算连续活跃天数"""
+    """计算连续活跃天数（单次查询最近 365 天记录，避免逐日 N+1 查询）"""
     try:
+        today = date.today()
+        start_date = today - timedelta(days=364)
+        rows = UserActivity.query.filter(
+            UserActivity.user_id == user_id,
+            UserActivity.activity_date >= start_date,
+            UserActivity.activity_date <= today,
+            UserActivity.total_activity_count > 0,
+        ).with_entities(UserActivity.activity_date).all()
+
+        active_dates = set()
+        for row in rows:
+            value = row[0] if row is not None else None
+            if value is None:
+                continue
+            if isinstance(value, datetime):
+                value = value.date()
+            active_dates.add(value)
+
         consecutive_days = 0
-        current_date = date.today()
-
-        # 从今天开始往前查找连续活跃的天数，最多回看 365 天
-        for _ in range(365):
-            activity = UserActivity.query.filter_by(
-                user_id=user_id,
-                activity_date=current_date
-            ).first()
-
-            if not (activity and activity.total_activity_count > 0):
-                return consecutive_days
-
+        current_date = today
+        while consecutive_days < 365 and current_date in active_dates:
             consecutive_days += 1
             current_date -= timedelta(days=1)
 
