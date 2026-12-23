@@ -132,12 +132,29 @@ def send_runtime_personal_message():
         metadata = payload.get('metadata') or {}
         if not isinstance(metadata, dict):
             return ApiResponse.error('metadata must be an object', 400).to_response()
+        if (payload.get('to_user_id') is not None
+                and payload.get('to_agent_id') is not None):
+            return ApiResponse.error(
+                'Provide only one of to_user_id or to_agent_id', 400).to_response()
         for key in ('to_user_id', 'to_agent_id', 'task_id'):
-            if payload.get(key) is not None:
-                try:
-                    payload[key] = int(payload[key])
-                except (TypeError, ValueError):
-                    return ApiResponse.error(f'{key} must be an integer', 400).to_response()
+            raw = payload.get(key)
+            if raw is None:
+                continue
+            if isinstance(raw, bool):
+                return ApiResponse.error(
+                    f'{key} must be a positive integer', 400).to_response()
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                return ApiResponse.error(
+                    f'{key} must be a positive integer', 400).to_response()
+            if isinstance(raw, float) and raw != value:
+                return ApiResponse.error(
+                    f'{key} must be a positive integer', 400).to_response()
+            if value <= 0:
+                return ApiResponse.error(
+                    f'{key} must be a positive integer', 400).to_response()
+            payload[key] = value
         message = _svc().send_message(
             _caller(), content,
             to_user_id=payload.get('to_user_id'),

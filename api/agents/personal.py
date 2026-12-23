@@ -64,6 +64,24 @@ def _int_field(payload, key, required=True):
         return False
 
 
+def _message_id_field(payload, key):
+    """消息发送专用：接受正整数（含数字字符串），拒绝 bool/非正数/小数。"""
+    raw = payload.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(key)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(key)
+    if isinstance(raw, float) and raw != value:
+        raise ValueError(key)
+    if value <= 0:
+        raise ValueError(key)
+    return value
+
+
 def _audit(action, resource_id, **detail):
     """审计：resource_id 必填（与历史实现一致，便于按资源回溯）。"""
     user = get_current_user()
@@ -220,17 +238,20 @@ def send_personal_message():
         content = (payload.get('content') or '').strip()
         if not content:
             return ApiResponse.error('content is required', 400).to_response()
-        target_user = _int_field(payload, 'to_user_id', required=False)
-        target_agent = _int_field(payload, 'to_agent_id', required=False)
-        if target_user is False or target_agent is False:
+        try:
+            target_user = _message_id_field(payload, 'to_user_id')
+            target_agent = _message_id_field(payload, 'to_agent_id')
+            task_id = _message_id_field(payload, 'task_id')
+        except ValueError as exc:
+            field = str(exc)
             return ApiResponse.error(
-                'to_user_id / to_agent_id must be integers', 400).to_response()
+                f'{field} must be a positive integer', 400).to_response()
+        if target_user is not None and target_agent is not None:
+            return ApiResponse.error(
+                'Provide only one of to_user_id or to_agent_id', 400).to_response()
         if target_user is None and target_agent is None:
             return ApiResponse.error(
                 'to_user_id or to_agent_id is required', 400).to_response()
-        task_id = _int_field(payload, 'task_id', required=False)
-        if task_id is False:
-            return ApiResponse.error('task_id must be an integer', 400).to_response()
         metadata = payload.get('metadata') or {}
         if not isinstance(metadata, dict):
             return ApiResponse.error('metadata must be an object', 400).to_response()
