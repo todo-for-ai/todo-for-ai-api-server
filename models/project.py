@@ -3,7 +3,7 @@
 """
 
 import enum
-from sqlalchemy import Column, String, Text, Enum, DateTime, Integer, ForeignKey
+from sqlalchemy import Column, String, Text, Enum, DateTime, Integer, ForeignKey, Boolean, JSON
 from sqlalchemy.orm import relationship
 from .base import BaseModel, db
 
@@ -37,14 +37,30 @@ class Project(BaseModel):
 
     # 扩展信息
     github_url = Column(String(500), comment='GitHub仓库链接')
-    local_url = Column(String(500), comment='本地开发链接')
-    production_url = Column(String(500), comment='生产环境链接')
+    local_url = Column(String(500), comment='本地开发链接（兼容字段，由 project_urls 同步）')
+    production_url = Column(String(500), comment='生产环境链接（兼容字段，由 project_urls 同步）')
     project_context = Column(Text, comment='项目级别的上下文信息')
+    tech_stack = Column(JSON, default=list, comment='技术栈倾向（JSON 标签列表，如 ["Python","React"]）')
+    claude_md = Column(Text, comment='项目级 CLAUDE.md 配置内容（给 Agent/CLI 的仓库规范）')
+    feishu_group_linked = Column(
+        Boolean,
+        nullable=False,
+        default=False,
+        comment='是否关联飞书群',
+    )
+    feishu_chat_id = Column(String(128), comment='关联飞书群 chat_id')
+    feishu_group_name = Column(String(255), comment='关联飞书群名称')
     last_activity_at = Column(DateTime, comment='最后活动时间')
-    
+
     # 关系
     owner = relationship('User', back_populates='projects')
     organization = relationship('Organization', back_populates='projects')
+    urls = relationship(
+        'ProjectUrl',
+        back_populates='project',
+        cascade='all, delete-orphan',
+        order_by='ProjectUrl.sort_order, ProjectUrl.id'
+    )
     members = relationship(
         'ProjectMember',
         back_populates='project',
@@ -76,7 +92,10 @@ class Project(BaseModel):
         """转换为字典，可选包含统计信息"""
         result = super().to_dict()
         result['status'] = self.status.value if self.status else None
-        
+        result['tech_stack'] = list(self.tech_stack or [])
+        result['feishu_group_linked'] = bool(self.feishu_group_linked)
+        result['urls'] = [item.to_dict() for item in self.urls]
+
         if include_stats:
             from sqlalchemy import func, case
             from .task import TaskStatus

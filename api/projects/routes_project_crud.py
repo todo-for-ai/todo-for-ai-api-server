@@ -16,7 +16,26 @@ from ..base import validate_json_request, ApiResponse
 
 from . import projects_bp
 from .shared import _invalidate_project_users
+from .project_fields import (
+    build_urls_from_legacy,
+    parse_profile_payload,
+    sync_legacy_field_to_urls,
+    sync_project_urls,
+)
 from api.organizations.events import record_organization_event
+
+_PROJECT_PROFILE_FIELDS = [
+    'tech_stack', 'claude_md', 'feishu_group_linked',
+    'feishu_chat_id', 'feishu_group_name', 'urls',
+]
+
+
+def _invalid_profile_field(message):
+    return ApiResponse.error(
+        message,
+        400,
+        error_details={"code": "INVALID_PROJECT_FIELD"},
+    ).to_response()
 
 
 def _user_display_name(user):
@@ -36,11 +55,30 @@ def create_project():
         # 验证请求数据
         data = validate_json_request(
             required_fields=['name'],
-            optional_fields=['description', 'color', 'status', 'github_url', 'local_url', 'production_url', 'project_context', 'organization_id']
+            optional_fields=[
+                'description', 'color', 'status', 'github_url', 'local_url',
+                'production_url', 'project_context', 'organization_id',
+                *_PROJECT_PROFILE_FIELDS,
+            ]
         )
 
         if isinstance(data, tuple):  # 错误响应
             return data
+
+        profile, profile_error = parse_profile_payload(data)
+        if profile_error:
+            return _invalid_profile_field(profile_error)
+
+        try:
+            if 'urls' in profile:
+                project_urls = profile['urls']
+            else:
+                project_urls = build_urls_from_legacy(
+                    data.get('local_url', ''),
+                    data.get('production_url', ''),
+                )
+        except ValueError as exc:
+            return _invalid_profile_field(str(exc))
 
         # 检查项目名称是否已存在（在用户范围内）
         existing_project = Project.query.filter_by(
@@ -72,9 +110,15 @@ def create_project():
             local_url=data.get('local_url', ''),
             production_url=data.get('production_url', ''),
             project_context=data.get('project_context', ''),
+            tech_stack=profile.get('tech_stack', []),
+            claude_md=profile.get('claude_md', ''),
+            feishu_group_linked=profile.get('feishu_group_linked', False),
+            feishu_chat_id=profile.get('feishu_chat_id'),
+            feishu_group_name=profile.get('feishu_group_name'),
             last_activity_at=current_time  # 设置最后活跃时间为创建时间
         )
         db.session.flush()
+        sync_project_urls(project, project_urls, current_user.email)
 
         ProjectMember.create(
             project_id=project.id,
@@ -166,11 +210,19 @@ def update_project(project_id):
 
         # 验证请求数据
         data = validate_json_request(
-            optional_fields=['name', 'description', 'color', 'status', 'github_url', 'local_url', 'production_url', 'project_context', 'organization_id']
+            optional_fields=[
+                'name', 'description', 'color', 'status', 'github_url',
+                'local_url', 'production_url', 'project_context',
+                'organization_id', *_PROJECT_PROFILE_FIELDS,
+            ]
         )
 
         if isinstance(data, tuple):  # 错误响应
             return data
+
+        profile, profile_error = parse_profile_payload(data)
+        if profile_error:
+            return _invalid_profile_field(profile_error)
 
         # 检查项目名称是否已被其他项目使用
         if 'name' in data and data['name'] != project.name:
@@ -194,15 +246,35 @@ def update_project(project_id):
                     return ApiResponse.forbidden("Access denied to organization").to_response()
                 project.organization_id = org_id
 
-        # 更新项目
-        project.update_from_dict(data)
+        # 更新项目基础字段与扩展标量字段
+        direct_data = {k: v for k, v in data.items() if k != 'urls'}
+        direct_data.update({k: v for k, v in profile.items() if k != 'urls'})
+        project.update_from_dict(direct_data)
 
         # 处理状态更新
         if 'status' in data:
             try:
                 project.status = ProjectStatus(data['status'])
             except ValueError:
+                db.session.rollback()
                 return ApiResponse.error(f"Invalid status: {data['status']}", 400).to_response()
+
+        # 同步多环境 URL；未传 urls 时兼容仅更新旧 local_url / production_url 的客户端
+        try:
+            if 'urls' in profile:
+                sync_project_urls(project, profile['urls'], current_user.email)
+            else:
+                if 'local_url' in data:
+                    sync_legacy_field_to_urls(
+                        project, 'local', data.get('local_url'), current_user.email
+                    )
+                if 'production_url' in data:
+                    sync_legacy_field_to_urls(
+                        project, 'prod', data.get('production_url'), current_user.email
+                    )
+        except ValueError as exc:
+            db.session.rollback()
+            return _invalid_profile_field(str(exc))
 
         # 更新项目最后活动时间
         project.last_activity_at = datetime.utcnow()

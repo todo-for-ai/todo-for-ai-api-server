@@ -51,7 +51,15 @@ def api_docs():
                         "description": "Project description",
                         "color": "Project color (hex)",
                         "github_url": "GitHub repository URL",
-                        "project_context": "Project-level context information"
+                        "local_url": "Local development URL (legacy, synced with project_urls)",
+                        "production_url": "Production URL (legacy, synced with project_urls)",
+                        "project_context": "Project-level context information",
+                        "tech_stack": "Preferred tech stack tags (array of strings)",
+                        "claude_md": "Project-level CLAUDE.md configuration content",
+                        "urls": "Environment URLs array; same environment supports multiple entries (environment: local/dev/test/pre/prod/other, label, url, description, is_primary, sort_order)",
+                        "feishu_group_linked": "Whether the project is linked to a Feishu group (boolean)",
+                        "feishu_chat_id": "Feishu group chat_id",
+                        "feishu_group_name": "Feishu group display name"
                     }
                 },
                 "get": {
