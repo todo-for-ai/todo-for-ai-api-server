@@ -28,6 +28,15 @@ from ._shared import (
     validate_json_request,
     record_task_event,
     get_owned_agent_or_response,
+    get_user_agent_or_response,
+    get_writable_agent_or_response,
+    accessible_user_project_ids,
+    agent_can_access_project,
+    agent_can_edit_project,
+    list_project_agents,
+    user_can_edit_project,
+    user_can_view_project,
+    user_editable_project_ids,
     _client_ip,
     _queue_sse,
 )
@@ -43,7 +52,7 @@ def broadcast_message(agent_id):
     """
     try:
         current_user = get_current_user()
-        agent, response = get_owned_agent_or_response(agent_id, current_user)
+        agent, response = get_writable_agent_or_response(agent_id, current_user)
         if response:
             return response
 
@@ -61,34 +70,50 @@ def broadcast_message(agent_id):
         event_type = (data.get("event_type") or "broadcast").strip().lower()
         payload = data.get("payload") or {}
 
-        # Find all other active agents owned by the same user
-        recipients = Agent.query.filter(
-            Agent.owner_id == current_user.id,
-            Agent.status == AgentStatus.ACTIVE,
-            Agent.id != agent_id,
-        ).all()
+        task = None
+        if task_id:
+            task = db.session.get(Task, task_id)
+            if not task or not user_can_view_project(current_user, task.project):
+                return ApiResponse.error("Task not found", 404).to_response()
+            if not user_can_edit_project(current_user, task.project):
+                return ApiResponse.error("Permission denied", 403).to_response()
+            if not agent_can_edit_project(agent, task.project):
+                return ApiResponse.error("Agent is not authorized for this task's project", 403).to_response()
+            # 项目协作语境：广播给同一项目内其他可协作的活跃 Agent
+            recipients = [
+                a for a in list_project_agents(task.project, require_edit=True)
+                if a.id != agent_id
+            ]
+        else:
+            # 无项目语境：沿用仅本人名下活跃 Agent 的投递范围
+            recipients = Agent.query.filter(
+                Agent.owner_id == current_user.id,
+                Agent.status == AgentStatus.ACTIVE,
+                Agent.id != agent_id,
+            ).all()
 
         # If a task_id is provided, post the event on that task
-        if task_id:
-            task = Task.query.filter_by(id=task_id).join(Project).filter(Project.owner_id == current_user.id).first()
-            if task:
-                record_task_event(
-                    task_id=task.id,
-                    event_type=event_type,
-                    actor_type="agent",
-                    agent=agent,
-                    payload={
-                        "content": content,
-                        "broadcast": True,
-                        "recipient_count": len(recipients),
-                        **payload,
-                    },
-                )
+        if task:
+            record_task_event(
+                task_id=task.id,
+                event_type=event_type,
+                actor_type="agent",
+                agent=agent,
+                payload={
+                    "content": content,
+                    "broadcast": True,
+                    "recipient_count": len(recipients),
+                    **payload,
+                },
+            )
 
-        # Create a notification for each recipient agent's owner
+        # Create a notification for each recipient agent's owner/creator
         for recipient in recipients:
+            recipient_user_id = (
+                recipient.owner_id or recipient.creator_user_id or current_user.id
+            )
             Notification.create_notification(
-                user_id=current_user.id,
+                user_id=recipient_user_id,
                 event_type=f"agent_broadcast_{event_type}",
                 agent_id=recipient.id,
                 task_id=task_id,
@@ -140,17 +165,17 @@ def send_agent_message(from_agent_id, to_agent_id):
         current_user = get_current_user()
         data = validate_json_request(
             required_fields=["content"],
-            optional_fields=["task_id", "message_type", "metadata"],
+            optional_fields=["task_id", "message_type", "metadata", "project_id"],
         )
         if not isinstance(data, dict):
             return data  # validate_json_request 的错误响应（Response 对象）
 
-        from_agent = Agent.query.filter_by(id=from_agent_id, owner_id=current_user.id).first()
-        if not from_agent:
+        from_agent, from_resp = get_writable_agent_or_response(from_agent_id, current_user)
+        if from_resp:
             return ApiResponse.not_found("Source agent not found").to_response()
 
-        to_agent = Agent.query.filter_by(id=to_agent_id, owner_id=current_user.id).first()
-        if not to_agent:
+        to_agent, to_resp = get_user_agent_or_response(to_agent_id, current_user)
+        if to_resp:
             return ApiResponse.not_found("Target agent not found").to_response()
 
         if from_agent_id == to_agent_id:
@@ -161,10 +186,53 @@ def send_agent_message(from_agent_id, to_agent_id):
         task_id = data.get("task_id")
         metadata = data.get("metadata", {})
 
-        # Record as a TaskEvent if task_id is provided
+        def _is_mine(agent):
+            return (
+                agent.owner_id == current_user.id
+                or agent.creator_user_id == current_user.id
+            )
+
+        task = None
         if task_id:
+            task = db.session.get(Task, task_id)
+            if not task or not user_can_view_project(current_user, task.project):
+                return ApiResponse.error("Task not found", 404).to_response()
+            if not user_can_edit_project(current_user, task.project):
+                return ApiResponse.error("Permission denied", 403).to_response()
+            if not agent_can_edit_project(from_agent, task.project) or not agent_can_access_project(to_agent, task.project):
+                return ApiResponse.error("Agent is not authorized for this task's project", 403).to_response()
+        elif not (_is_mine(from_agent) and _is_mine(to_agent)):
+            # 跨成员 Agent 通信必须有共同可协作项目（显式 project_id 或双方均可访问的项目）
+            project_ids = requested_project_ids = None
+            raw_project_id = data.get("project_id")
+            if raw_project_id is not None:
+                try:
+                    requested_project_ids = {int(raw_project_id)}
+                except (TypeError, ValueError):
+                    return ApiResponse.error("Invalid project_id", 400).to_response()
+            else:
+                requested_project_ids = (
+                    user_editable_project_ids(current_user)
+                    & accessible_user_project_ids(current_user)
+                )
+            # 仅在当前用户可编辑的项目中建立跨成员 Agent 通信
+            requested_project_ids = (
+                set(requested_project_ids or []) & user_editable_project_ids(current_user)
+            )
+            shared = False
+            for project in Project.query.filter(Project.id.in_(list(requested_project_ids or []))).all():
+                if agent_can_edit_project(from_agent, project) and agent_can_access_project(to_agent, project):
+                    shared = True
+                    break
+            if not shared:
+                return ApiResponse.error(
+                    "Agents do not share an authorized project", 403
+                ).to_response()
+
+        # Record as a TaskEvent if task_id is provided
+        if task:
             TaskEvent.create(
-                task_id=task_id,
+                task_id=task.id,
                 event_type=f"agent.message.{message_type}",
                 actor_type="agent",
                 actor_agent_id=from_agent.id,
@@ -177,9 +245,13 @@ def send_agent_message(from_agent_id, to_agent_id):
                 },
             )
 
-        # Create persistent notification
+        recipient_user_id = (
+            to_agent.owner_id or to_agent.creator_user_id or current_user.id
+        )
+
+        # Create persistent notification for the target Agent's owner/creator
         Notification.create(
-            user_id=current_user.id,
+            user_id=recipient_user_id,
             agent_id=to_agent.id,
             event_type=f"agent.direct_message",
             payload={
@@ -194,7 +266,7 @@ def send_agent_message(from_agent_id, to_agent_id):
         )
 
         # Queue SSE
-        _queue_sse(current_user.id, "agent.direct_message", {
+        _queue_sse(recipient_user_id, "agent.direct_message", {
             "content": content,
             "from_agent": {"id": from_agent.id, "name": from_agent.name, "kind": from_agent.kind.value if from_agent.kind else None},
             "to_agent": {"id": to_agent.id, "name": to_agent.name, "kind": to_agent.kind.value if to_agent.kind else None},
@@ -234,8 +306,8 @@ def get_agent_messages(agent_id):
     """
     try:
         current_user = get_current_user()
-        agent = Agent.query.filter_by(id=agent_id, owner_id=current_user.id).first()
-        if not agent:
+        agent, agent_resp = get_user_agent_or_response(agent_id, current_user)
+        if agent_resp:
             return ApiResponse.not_found("Agent not found").to_response()
 
         args = get_request_args()
@@ -287,8 +359,8 @@ def get_agent_collaborators(agent_id):
     Returns: { collaborators: [{agent_id, name, sent, received, total}] }
     """
     user = get_current_user()
-    agent = Agent.query.filter_by(id=agent_id, owner_id=user.id).first()
-    if not agent:
+    agent, agent_resp = get_user_agent_or_response(agent_id, user)
+    if agent_resp:
         return ApiResponse.not_found("Agent not found").to_response()
     try:
         limit = max(1, min(50, int(request.args.get("limit", 10))))
@@ -300,13 +372,11 @@ def get_agent_collaborators(agent_id):
     sent_rows = AuditLog.query.filter(
         AuditLog.action == "agent.direct_message",
         AuditLog.actor_agent_id == agent_id,
-        AuditLog.actor_user_id == user.id,
     ).all()
     recv_rows = AuditLog.query.filter(
         AuditLog.action == "agent.direct_message",
         AuditLog.resource_type == "agent",
         AuditLog.resource_id == agent_id,
-        AuditLog.actor_user_id == user.id,
     ).all()
 
     counts = {}  # partner_id -> {sent, received}

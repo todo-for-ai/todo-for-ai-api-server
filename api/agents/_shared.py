@@ -77,11 +77,17 @@ from ..base import ApiResponse, get_pagination_args, get_request_args, paginate_
 from ..sse import notify_sse
 from services.project_access import (
     accessible_user_project_ids,
+    accessible_user_agents,
     agent_can_access_project,
     agent_can_edit_project,
+    get_user_project_role,
+    list_project_agents,
     user_can_edit_project,
     user_can_use_agent_in_shared_project,
     user_can_view_project,
+    user_can_write_as_agent,
+    user_editable_project_ids,
+    user_is_project_admin,
 )
 from . import agents_bp  # noqa: E402  (defined in __init__.py)
 
@@ -200,8 +206,11 @@ def parse_enum(enum_cls, value, field_name):
 
 
 def get_owned_agent_or_response(agent_id, current_user):
-    agent = Agent.query.filter_by(id=agent_id, owner_id=current_user.id).first()
-    if not agent:
+    """Agent 管理（改配置/删除等）仅限本人或创建者。"""
+    agent = db.session.get(Agent, agent_id)
+    if not agent or (
+        agent.owner_id != current_user.id and agent.creator_user_id != current_user.id
+    ):
         return None, ApiResponse.error("Agent not found", 404).to_response()
     return agent, None
 
@@ -237,6 +246,22 @@ def get_user_agent_or_response(agent_id, current_user):
     if not is_mine and not user_can_use_agent_in_shared_project(current_user, agent):
         return None, ApiResponse.error("Agent not found", 404).to_response()
     return agent, None
+
+
+def get_writable_agent_or_response(agent_id, current_user):
+    """用户可代表其发起写操作的 Agent：本人所有/创建，或用户在可编辑共享项目中有权使用。"""
+    agent = db.session.get(Agent, agent_id)
+    if not agent:
+        return None, ApiResponse.error("Agent not found", 404).to_response()
+    is_mine = agent.owner_id == current_user.id or agent.creator_user_id == current_user.id
+    if is_mine:
+        return agent, None
+    project_ids = user_editable_project_ids(current_user)
+    if project_ids:
+        projects = Project.query.filter(Project.id.in_(list(project_ids))).all()
+        if any(agent_can_edit_project(agent, project) for project in projects):
+            return agent, None
+    return None, ApiResponse.error("Agent not found", 404).to_response()
 
 
 def get_project_agent_or_response(agent_id, current_user, project, require_edit=True):
@@ -518,10 +543,12 @@ def expire_stale_assignments(current_user=None, agent_id=None, task_id=None):
     )
 
     if current_user:
-        query = query.join(Task, TaskAssignment.task_id == Task.id).join(
-            Project,
-            Task.project_id == Project.id,
-        ).filter(Project.owner_id == current_user.id)
+        project_ids = accessible_user_project_ids(current_user)
+        if not project_ids:
+            return []
+        query = query.join(Task, TaskAssignment.task_id == Task.id).filter(
+            Task.project_id.in_(list(project_ids))
+        )
 
     if agent_id:
         query = query.filter(TaskAssignment.agent_id == agent_id)

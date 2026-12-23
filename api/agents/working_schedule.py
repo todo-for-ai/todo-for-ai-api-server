@@ -19,6 +19,7 @@ from ._shared import (
     Notification,
     get_current_user,
     get_owned_agent_or_response,
+    get_user_agent_or_response,
     unified_auth_required,
     validate_json_request,
     _client_ip,
@@ -44,7 +45,7 @@ def _schedule_payload(agent):
 def get_working_schedule(agent_id):
     """Get an Agent's working time window config plus its current evaluation."""
     current_user = get_current_user()
-    agent, response = get_owned_agent_or_response(agent_id, current_user)
+    agent, response = get_user_agent_or_response(agent_id, current_user)
     if response:
         return response
     return ApiResponse.success(_schedule_payload(agent), "Working schedule retrieved").to_response()
@@ -110,7 +111,7 @@ def preview_working_schedule(agent_id):
     供编辑器在保存前实时反馈 in_window / next_window_at。
     """
     current_user = get_current_user()
-    agent, response = get_owned_agent_or_response(agent_id, current_user)
+    agent, response = get_user_agent_or_response(agent_id, current_user)
     if response:
         return response
 

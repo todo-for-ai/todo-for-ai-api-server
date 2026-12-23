@@ -25,6 +25,10 @@ from ._shared import (
     active_assignment_filter,
     expire_stale_assignments_for_task,
     find_active_assignment,
+    list_project_agents,
+    user_can_edit_project,
+    user_can_use_agent_in_shared_project,
+    user_editable_project_ids,
 )
 
 
@@ -117,8 +121,8 @@ def normalize_dispatch_policy(data, current_user=None):
             if project_id <= 0:
                 raise ValueError("project_id must be a positive integer")
             if current_user is not None:
-                project = Project.query.filter_by(id=project_id, owner_id=current_user.id).first()
-                if not project:
+                project = db.session.get(Project, project_id)
+                if not project or not user_can_edit_project(current_user, project):
                     raise ValueError("project_id does not belong to current user")
             policy["project_id"] = project_id
 
@@ -154,11 +158,13 @@ def normalize_dispatch_policy(data, current_user=None):
                 if agent_id not in normalized_ids:
                     normalized_ids.append(agent_id)
             if current_user is not None and normalized_ids:
-                owned_count = Agent.query.filter(
-                    Agent.owner_id == current_user.id,
-                    Agent.id.in_(normalized_ids),
-                ).count()
-                if owned_count != len(normalized_ids):
+                candidate_agents = Agent.query.filter(Agent.id.in_(normalized_ids)).all()
+                if len(candidate_agents) != len(normalized_ids):
+                    raise ValueError("candidate_agent_ids must belong to current user")
+                if not all(
+                    user_can_use_agent_in_shared_project(current_user, agent)
+                    for agent in candidate_agents
+                ):
                     raise ValueError("candidate_agent_ids must belong to current user")
             policy["candidate_agent_ids"] = normalized_ids
 
@@ -186,12 +192,17 @@ def resolve_dispatch_options(coordinator, data, current_user=None):
 
 
 def collect_claimable_tasks(current_user, project_id=None, limit=50):
-    """Return owner tasks that currently have no active assignment, priority-ordered."""
-    query = Task.query.join(Project).filter(
-        Project.owner_id == current_user.id,
+    """Return editable-project tasks that currently have no active assignment, priority-ordered."""
+    project_ids = user_editable_project_ids(current_user)
+    if not project_ids:
+        return []
+    query = Task.query.filter(
+        Task.project_id.in_(list(project_ids)),
         Task.status.in_([TaskStatus.TODO, TaskStatus.IN_PROGRESS, TaskStatus.REVIEW]),
     )
     if project_id:
+        if int(project_id) not in project_ids:
+            return []
         query = query.filter(Task.project_id == project_id)
 
     candidates = query.order_by(Task.priority.desc(), Task.created_at.asc()).limit(limit).all()
@@ -204,24 +215,36 @@ def collect_claimable_tasks(current_user, project_id=None, limit=50):
     return claimable
 
 
-def find_available_worker_agents(current_user, coordinator, candidate_agent_ids=None, include_self=False):
+def find_available_worker_agents(current_user, coordinator, candidate_agent_ids=None,
+                                 include_self=False, project_id=None):
     """Return ACTIVE worker Agents that have spare capacity (no live assignment).
 
+    Worker pool includes Agents authorized to collaborate on the user's editable
+    projects (shared-project collaborators' Agents as well as the user's own).
     Worker pool excludes the dispatching coordinator (unless ``include_self``) and
     any other coordinator-kind Agents, since coordinators orchestrate rather than
     execute. An Agent already holding a live assignment is considered busy and is
     skipped so a single dispatch round spreads work rather than piling it on one Agent.
     """
-    query = Agent.query.filter(
-        Agent.owner_id == current_user.id,
-        Agent.status == AgentStatus.ACTIVE,
-    )
+    project_ids = user_editable_project_ids(current_user)
+    if project_id:
+        project_ids = project_ids & {int(project_id)}
+    if not project_ids:
+        return []
+    candidates = {}
+    for project in Project.query.filter(Project.id.in_(list(project_ids))).all():
+        for agent in list_project_agents(project, require_edit=True):
+            candidates[agent.id] = agent
+
     if candidate_agent_ids:
-        query = query.filter(Agent.id.in_(candidate_agent_ids))
+        wanted = {int(aid) for aid in candidate_agent_ids}
+        candidates = {aid: agent for aid, agent in candidates.items() if aid in wanted}
 
     now = datetime.utcnow()
     available = []
-    for agent in query.all():
+    for agent in candidates.values():
+        if agent.status != AgentStatus.ACTIVE:
+            continue
         if agent.id == coordinator.id and not include_self:
             continue
         if agent.kind == AgentKind.COORDINATOR and agent.id != coordinator.id:

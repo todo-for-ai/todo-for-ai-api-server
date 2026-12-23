@@ -421,3 +421,201 @@ class TestAgentCollaborationOnSharedProjects:
         assert client.put(f"{BASE}/agents/tasks/{t.id}/shared-context",
                           headers=world["viewer_headers"],
                           json={"key": "k2", "value": "v2"}).status_code == 404
+
+
+class TestSharedProjectAgentCollaboration:
+    def test_member_broadcast_and_direct_message_in_project(self, client, world):
+        mh = world["member_headers"]
+        vh = world["viewer_headers"]
+        oh = world["outsider_headers"]
+        t = world["task"]
+        from_agent = world["member_ws_agent"]
+        to_agent = world["ws_agent"]
+
+        # 共享项目成员广播到项目内其他可协作 Agent
+        resp = client.post(
+            f"{BASE}/agents/agents/{from_agent.id}/broadcast",
+            headers=mh,
+            json={"content": "hello shared project", "task_id": t.id},
+        )
+        assert resp.status_code == 200, resp.get_json()
+        data = resp.get_json()["data"]
+        assert to_agent.id in data["recipient_agent_ids"]
+        assert from_agent.id not in data["recipient_agent_ids"]
+
+        # 只读成员 / 项目外用户不允许在项目任务上广播
+        assert client.post(
+            f"{BASE}/agents/agents/{world['viewer_agent'].id}/broadcast",
+            headers=vh,
+            json={"content": "no", "task_id": t.id},
+        ).status_code == 403
+        assert client.post(
+            f"{BASE}/agents/agents/{world['outsider_agent'].id}/broadcast",
+            headers=oh,
+            json={"content": "no", "task_id": t.id},
+        ).status_code == 404
+
+        # 成员可让共享项目内两个 Agent 围绕任务直连
+        dm = client.post(
+            f"{BASE}/agents/{from_agent.id}/message/{to_agent.id}",
+            headers=mh,
+            json={"content": "coordinate", "task_id": t.id},
+        )
+        assert dm.status_code == 200, dm.get_json()
+
+        # 只读成员在项目任务语境下不能直连
+        dm_viewer = client.post(
+            f"{BASE}/agents/{world['viewer_agent'].id}/message/{to_agent.id}",
+            headers=vh,
+            json={"content": "no", "task_id": t.id},
+        )
+        assert dm_viewer.status_code == 403
+
+        # 成员可查看共享项目 Agent 的收件箱/日程/知识只读入口
+        assert client.get(
+            f"{BASE}/agents/{from_agent.id}/working-schedule", headers=mh
+        ).status_code == 200
+        assert client.get(
+            f"{BASE}/agents/{from_agent.id}/working-schedule", headers=vh
+        ).status_code == 200
+        assert client.put(
+            f"{BASE}/agents/{to_agent.id}/working-schedule",
+            headers=mh,
+            json={"working_schedule": {"enabled": False}},
+        ).status_code == 404
+
+    def test_run_logs_and_conflicts_respect_project_roles(self, client, world):
+        t = world["task"]
+        from models import AgentConflict, AgentRun, ConflictSeverity, ConflictStatus, ConflictType
+        run = AgentRun(
+            agent_id=world["member_ws_agent"].id,
+            task_id=t.id,
+            state="queued",
+        )
+        conflict = AgentConflict(
+            owner_id=world["owner"].id,
+            conflict_type=ConflictType.ASSIGNMENT_STALE,
+            severity=ConflictSeverity.WARNING,
+            status=ConflictStatus.DETECTED,
+            task_id=t.id,
+            agent_ids=[world["ws_agent"].id],
+            title="shared conflict",
+        )
+        db.session.add_all([run, conflict])
+        db.session.commit()
+
+        # 运行日志：成员可读可写，只读成员只读，外部用户不可见
+        assert client.get(
+            f"{BASE}/agents/runs/{run.id}/logs", headers=world["member_headers"]
+        ).status_code == 200
+        assert client.get(
+            f"{BASE}/agents/runs/{run.id}/logs", headers=world["viewer_headers"]
+        ).status_code == 200
+        assert client.get(
+            f"{BASE}/agents/runs/{run.id}/logs", headers=world["outsider_headers"]
+        ).status_code == 403
+        assert client.post(
+            f"{BASE}/agents/runs/{run.id}/logs",
+            headers=world["member_headers"],
+            json={"entries": [{"level": "info", "message": "member log"}]},
+        ).status_code == 201
+        assert client.post(
+            f"{BASE}/agents/runs/{run.id}/logs",
+            headers=world["viewer_headers"],
+            json={"entries": [{"level": "info", "message": "viewer log"}]},
+        ).status_code == 403
+
+        # 冲突：共享项目成员可见；只读成员不能确认；外部用户不可见
+        assert client.get(
+            f"{BASE}/agents/conflicts/{conflict.id}", headers=world["member_headers"]
+        ).status_code == 200
+        assert client.get(
+            f"{BASE}/agents/conflicts/{conflict.id}", headers=world["viewer_headers"]
+        ).status_code == 200
+        assert client.get(
+            f"{BASE}/agents/conflicts/{conflict.id}", headers=world["outsider_headers"]
+        ).status_code == 404
+        assert client.post(
+            f"{BASE}/agents/conflicts/{conflict.id}/acknowledge",
+            headers=world["viewer_headers"],
+        ).status_code == 404
+        assert client.post(
+            f"{BASE}/agents/conflicts/{conflict.id}/acknowledge",
+            headers=world["member_headers"],
+        ).status_code == 200
+        listed = client.get(
+            f"{BASE}/agents/conflicts", headers=world["member_headers"]
+        ).get_json()["data"]["items"]
+        assert any(item["id"] == conflict.id for item in listed)
+        outsider_listed = client.get(
+            f"{BASE}/agents/conflicts", headers=world["outsider_headers"]
+        ).get_json()["data"]["items"]
+        assert all(item["id"] != conflict.id for item in outsider_listed)
+
+    def test_protocol_and_cross_project_permissions(self, client, world):
+        p = world["project"]
+        owner_headers = world["owner_headers"]
+        member_headers = world["member_headers"]
+        viewer_headers = world["viewer_headers"]
+        outsider_headers = world["outsider_headers"]
+
+        created = client.post(
+            f"{BASE}/agents/protocols",
+            headers=member_headers,
+            json={
+                "protocol_type": "proposal",
+                "title": "shared proposal",
+                "initiator_agent_id": world["member_ws_agent"].id,
+                "project_id": p.id,
+            },
+        )
+        assert created.status_code == 201, created.get_json()
+        protocol_id = created.get_json()["data"]["id"]
+
+        assert client.get(
+            f"{BASE}/agents/protocols/{protocol_id}", headers=viewer_headers
+        ).status_code == 200
+        assert client.get(
+            f"{BASE}/agents/protocols/{protocol_id}", headers=outsider_headers
+        ).status_code == 404
+
+        # 只读成员不能以 Agent 身份响应协议
+        resp_viewer = client.post(
+            f"{BASE}/agents/protocols/{protocol_id}/respond",
+            headers=viewer_headers,
+            json={"agent_id": world["viewer_agent"].id, "message_type": "comment",
+                  "content": "viewer comment"},
+        )
+        assert resp_viewer.status_code == 400
+
+        resp_member = client.post(
+            f"{BASE}/agents/protocols/{protocol_id}/respond",
+            headers=member_headers,
+            json={"agent_id": world["member_ws_agent"].id, "message_type": "comment",
+                  "content": "member comment"},
+        )
+        assert resp_member.status_code == 201, resp_member.get_json()
+
+        # 跨项目授权只允许目标项目 ADMIN/OWNER
+        resp = client.post(
+            f"{BASE}/agents/cross-project/authorize",
+            headers=member_headers,
+            json={"agent_id": world["member_agent"].id, "project_id": p.id},
+        )
+        assert resp.status_code == 400
+        resp = client.post(
+            f"{BASE}/agents/cross-project/authorize",
+            headers=owner_headers,
+            json={"agent_id": world["ws_agent"].id, "project_id": p.id},
+        )
+        assert resp.status_code == 200, resp.get_json()
+
+        # 外部用户看不到项目内 Agent 的跨项目列表
+        assert client.get(
+            f"{BASE}/agents/{world['ws_agent'].id}/cross-project",
+            headers=member_headers,
+        ).status_code == 200
+        assert client.get(
+            f"{BASE}/agents/{world['ws_agent'].id}/cross-project",
+            headers=outsider_headers,
+        ).status_code == 404

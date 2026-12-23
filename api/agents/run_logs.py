@@ -18,6 +18,8 @@ from ._shared import (
     get_request_args,
     validate_json_request,
     flush_sse_notifications,
+    user_can_view_project,
+    user_can_edit_project,
 )
 from .task_shared_context import _RUN_LOG_LEVELS, _RUN_LOG_MAX_PER_CALL
 
@@ -40,7 +42,7 @@ def list_run_logs(run_id):
         if not run:
             return ApiResponse.error("Run not found", 404).to_response()
         task = Task.query.get(run.task_id)
-        if not task or task.project.owner_id != current_user.id:
+        if not task or not user_can_view_project(current_user, task.project):
             return ApiResponse.error("Access denied", 403).to_response()
 
         args = get_request_args()
@@ -87,7 +89,7 @@ def append_run_logs(run_id):
         if not run:
             return ApiResponse.error("Run not found", 404).to_response()
         task = Task.query.get(run.task_id)
-        if not task or task.project.owner_id != current_user.id:
+        if not task or not user_can_edit_project(current_user, task.project):
             return ApiResponse.error("Access denied", 403).to_response()
 
         data = validate_json_request(required_fields=["entries"])

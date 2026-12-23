@@ -30,6 +30,7 @@ from ._shared import (
     _queue_sse,
     parse_enum,
     get_owned_agent_or_response,
+    get_user_agent_or_response,
 )
 
 
@@ -288,11 +289,11 @@ def discover_agents():
 def get_agent(agent_id):
     """Get Agent details."""
     current_user = get_current_user()
-    agent, response = get_owned_agent_or_response(agent_id, current_user)
+    agent, response = get_user_agent_or_response(agent_id, current_user)
     if response:
         return response
 
-    stale_agents = mark_stale_agents_offline(owner_id=current_user.id)
+    stale_agents = mark_stale_agents_offline(owner_id=agent.owner_id or current_user.id)
     expired_assignments = expire_stale_assignments(current_user=current_user, agent_id=agent.id)
     if stale_agents or expired_assignments:
         db.session.commit()
