@@ -246,7 +246,7 @@ def create_organization():
         )
 
         db.session.commit()
-        invalidate_user_caches(current_user.id)
+        invalidate_user_caches(current_user.id, invalidate_dashboard=True)
 
         payload = organization.to_dict(include_stats=True)
         payload['current_user_role'] = 'owner'

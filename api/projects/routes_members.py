@@ -165,7 +165,7 @@ def invite_project_member(project_id):
 
         db.session.commit()
         _invalidate_project_users(project_id)
-        invalidate_user_caches(target_user.id)
+        invalidate_user_caches(target_user.id, invalidate_dashboard=True)
         return ApiResponse.success(
             member.to_dict(include_user=True),
             "Project member invited successfully"
@@ -228,7 +228,7 @@ def update_project_member(project_id, user_id):
 
         db.session.commit()
         _invalidate_project_users(project_id)
-        invalidate_user_caches(user_id)
+        invalidate_user_caches(user_id, invalidate_dashboard=True)
         return ApiResponse.success(
             member.to_dict(include_user=True),
             "Project member updated successfully"
@@ -271,7 +271,7 @@ def remove_project_member(project_id, user_id):
         db.session.commit()
         _invalidate_project_users(project_id)
         # 被移除成员已不在 _project_member_user_ids 中，需要单独清理其缓存
-        invalidate_user_caches(user_id)
+        invalidate_user_caches(user_id, invalidate_dashboard=True)
         return ApiResponse.success(None, "Project member removed successfully").to_response()
     except Exception as e:
         db.session.rollback()

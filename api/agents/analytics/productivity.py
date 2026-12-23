@@ -6,6 +6,7 @@
 
 from flask import request
 
+from core.dashboard_cache import dashboard_cached
 from .._shared import ApiResponse, agents_bp, get_current_user, unified_auth_required
 from services.agent_productivity_analytics import (
     idle_ranking,
@@ -35,6 +36,7 @@ def _parse_float_arg(name, default, minimum, maximum):
 
 @agents_bp.route("/productivity", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_productivity():
     """Per-Agent productivity stats: assignments by state, completion rate,
     average completion duration. Sorted by done desc, limited."""
@@ -47,6 +49,7 @@ def agent_productivity():
 
 @agents_bp.route("/productivity/trend", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_productivity_trend():
     """Daily done/failed assignment trend, with per-kind layering."""
     user = get_current_user()
@@ -56,6 +59,7 @@ def agent_productivity_trend():
 
 @agents_bp.route("/productivity/alerts", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_productivity_alerts():
     """Low-efficiency alerts: completion rate below threshold or failure rate
     above threshold, with at least ``min_assignments`` assignments."""
@@ -71,6 +75,7 @@ def agent_productivity_alerts():
 
 @agents_bp.route("/productivity/by-kind", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_productivity_by_kind():
     """Productivity comparison grouped by Agent kind."""
     user = get_current_user()
@@ -80,6 +85,7 @@ def agent_productivity_by_kind():
 
 @agents_bp.route("/productivity/hourly-heatmap", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_productivity_hourly_heatmap():
     """Hour-of-day × Agent completion heatmap (Python-side hour extraction)."""
     user = get_current_user()
@@ -91,6 +97,7 @@ def agent_productivity_hourly_heatmap():
 
 @agents_bp.route("/productivity/calendar-heatmap", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_productivity_calendar_heatmap():
     """Date × Agent completion calendar heatmap (GitHub-style)."""
     user = get_current_user()
@@ -102,6 +109,7 @@ def agent_productivity_calendar_heatmap():
 
 @agents_bp.route("/productivity/weekly-comparison", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_productivity_weekly_comparison():
     """Week-over-week done comparison per Agent with change percentage."""
     user = get_current_user()
@@ -112,6 +120,7 @@ def agent_productivity_weekly_comparison():
 
 @agents_bp.route("/idle-ranking", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def agent_idle_ranking():
     """Agents ranked by idle duration with stage classification
     (active/idle/stale/dormant/never)."""

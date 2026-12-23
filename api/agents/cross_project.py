@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from flask import request
 from sqlalchemy import func
 
+from core.dashboard_cache import dashboard_cached
 from ._shared import (
     agents_bp,
     ApiResponse,
@@ -572,6 +573,7 @@ def claim_cross_project_task(agent_id, task_id):
 
 @agents_bp.route("/cross-project-efficiency", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def cross_project_efficiency():
     """Measure realized value of cross-project Agent authorizations.
 

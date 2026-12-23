@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from flask import request
 from sqlalchemy import func, or_
 
+from core.dashboard_cache import dashboard_cached
 from .task_escalation import escalate_overdue_tasks as _escalate_overdue_tasks  # 潜伏 NameError 修复
 from ._shared import (
     agents_bp,
@@ -453,6 +454,7 @@ def orchestrate():
 
 @agents_bp.route("/maintenance/orchestrator/status", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def orchestrator_status():
     """Return the built-in scheduler state and the last orchestration cycle
     summary (if the scheduler is enabled)."""
@@ -466,6 +468,7 @@ def orchestrator_status():
 
 @agents_bp.route("/maintenance/orchestrator/history", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def orchestrator_history():
     """Return recent orchestration run records for trend analysis.
 
@@ -500,6 +503,7 @@ def orchestrator_history():
 
 @agents_bp.route("/maintenance/orchestrator/daily-trend", methods=["GET"])
 @unified_auth_required
+@dashboard_cached()
 def orchestrator_daily_trend():
     """Daily aggregation of orchestration runs for trend visualization.
 

@@ -114,6 +114,7 @@ class Config:
 
     # Redis 配置（默认本地启动无密码）
     REDIS_ENABLED = os.environ.get('REDIS_ENABLED', 'true').lower() == 'true'
+    DASHBOARD_CACHE_ENABLED = os.environ.get('DASHBOARD_CACHE_ENABLED', 'true').lower() == 'true'
     REDIS_HOST = os.environ.get('REDIS_HOST', '127.0.0.1')
     REDIS_PORT = int(os.environ.get('REDIS_PORT', 6379))
     REDIS_DB = int(os.environ.get('REDIS_DB', 0))
@@ -163,6 +164,10 @@ class DevelopmentConfig(Config):
 class TestingConfig(Config):
     """测试环境配置"""
     TESTING = True
+    # 测试默认关闭真实 Redis 与看板缓存，避免进程内/单测数据污染本机 Redis；
+    # 需要缓存/Redis 的测试可显式打开并打桩 redis_client。
+    REDIS_ENABLED = False
+    DASHBOARD_CACHE_ENABLED = False
     SQLALCHEMY_DATABASE_URI = os.environ.get('TEST_DATABASE_URL') or \
         'sqlite:///:memory:'
     WTF_CSRF_ENABLED = False

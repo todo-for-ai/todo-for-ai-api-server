@@ -67,4 +67,4 @@ def _project_member_user_ids(project_id):
 
 def _invalidate_project_users(project_id):
     for user_id in _project_member_user_ids(project_id):
-        invalidate_user_caches(user_id)
+        invalidate_user_caches(user_id, invalidate_dashboard=True)
