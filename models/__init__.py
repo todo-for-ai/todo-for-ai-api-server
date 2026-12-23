@@ -153,8 +153,12 @@ from .conflicts import (
 from .client_session import (
     ClientSession,
     ClientSessionEvent,
+    ClientSessionCommand,
     CLIENT_SESSION_STATES,
     CLIENT_SESSION_TERMINAL_STATES,
+    CLIENT_SESSION_COMMAND_KINDS,
+    CLIENT_SESSION_COMMAND_STATUSES,
+    CLIENT_SESSION_BUDGET_POLICIES,
     DEFAULT_CLIENT_STALE_SECONDS,
 )
 from .personal_agent import (
@@ -324,8 +328,12 @@ __all__ = [
     'PersonalAgentReminder',
     'ClientSession',
     'ClientSessionEvent',
+    'ClientSessionCommand',
     'CLIENT_SESSION_STATES',
     'CLIENT_SESSION_TERMINAL_STATES',
+    'CLIENT_SESSION_COMMAND_KINDS',
+    'CLIENT_SESSION_COMMAND_STATUSES',
+    'CLIENT_SESSION_BUDGET_POLICIES',
     'DEFAULT_CLIENT_STALE_SECONDS',
     'DelegationStatus',
     'AgentSandbox',

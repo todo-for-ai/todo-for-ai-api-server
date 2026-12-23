@@ -10,6 +10,11 @@ Client Sessions API.
 - POST /client-sessions/<session_key>/heartbeat
 - POST /client-sessions/<session_key>/progress
 - POST /client-sessions/<session_key>/end
+- POST /client-sessions/<session_key>/usage
+- GET  /client-sessions/<session_key>/events
+- POST /client-sessions/<session_key>/commands   (用户在平台侧下发接管指令)
+- GET  /client-sessions/<session_key>/commands   (本地客户端轮询 / 用户查看)
+- POST /client-sessions/<session_key>/commands/<id>/ack
 - GET  /client-sessions
 - GET  /client-sessions/clients
 - GET  /client-sessions/<session_key>
@@ -26,9 +31,13 @@ from models import (
     Agent,
     AgentSession,
     ApiToken,
+    CLIENT_SESSION_BUDGET_POLICIES,
+    CLIENT_SESSION_COMMAND_KINDS,
+    CLIENT_SESSION_COMMAND_STATUSES,
     CLIENT_SESSION_STATES,
     CLIENT_SESSION_TERMINAL_STATES,
     ClientSession,
+    ClientSessionCommand,
     ClientSessionEvent,
     Project,
     ProjectMember,
@@ -94,6 +103,15 @@ def client_sessions_auth_required(f):
 
 _TERMINAL_STATES = set(CLIENT_SESSION_TERMINAL_STATES)
 _VALID_STATES = set(CLIENT_SESSION_STATES)
+_VALID_COMMAND_KINDS = set(CLIENT_SESSION_COMMAND_KINDS)
+_VALID_COMMAND_STATUSES = set(CLIENT_SESSION_COMMAND_STATUSES)
+_ACK_STATUSES = {'done', 'failed', 'ignored'}
+_VALID_BUDGET_POLICIES = set(CLIENT_SESSION_BUDGET_POLICIES)
+_BUDGET_INT_KEYS = ('time_budget_seconds', 'token_budget')
+_BUDGET_FLOAT_KEYS = ('cost_budget_usd',)
+_BUDGET_ADD_KEYS = ('add_time_seconds', 'add_tokens', 'add_cost_usd')
+_BUDGET_KEYS = set(_BUDGET_INT_KEYS + _BUDGET_FLOAT_KEYS + _BUDGET_ADD_KEYS + ('budget_policy',))
+_MAX_MESSAGE_LENGTH = 20000
 
 
 def _utcnow():
@@ -231,7 +249,113 @@ def _apply_fields(session, data, now):
         merged = dict(session.extra or {})
         merged.update(data.get('metadata'))
         session.extra = merged
+    return _apply_budget_fields(session, data)
+
+
+def _budget_source(data):
+    """预算字段既支持平铺在请求体，也支持放在 ``budget`` 子对象里。"""
+    source = {}
+    nested = data.get('budget')
+    if isinstance(nested, dict):
+        source.update(nested)
+    for key in _BUDGET_KEYS:
+        if key in data:
+            source[key] = data[key]
+    return source
+
+
+def _parse_non_negative_int(value, field):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None, f'invalid {field}'
+    if number < 0:
+        return None, f'{field} must be >= 0'
+    return number, None
+
+
+def _parse_non_negative_float(value, field):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None, f'invalid {field}'
+    if number < 0 or number != number:  # NaN
+        return None, f'{field} must be >= 0'
+    return number, None
+
+
+def _apply_budget_fields(session, data):
+    """把请求体中出现的预算字段写入会话，返回错误信息或 None。"""
+    source = _budget_source(data)
+    if not source:
+        return None
+    for key in _BUDGET_INT_KEYS:
+        if key in source:
+            if source[key] is None:
+                setattr(session, key, None)
+            else:
+                number, err = _parse_non_negative_int(source[key], key)
+                if err:
+                    return err
+                setattr(session, key, number)
+    for key in _BUDGET_FLOAT_KEYS:
+        if key in source:
+            if source[key] is None:
+                setattr(session, key, None)
+            else:
+                number, err = _parse_non_negative_float(source[key], key)
+                if err:
+                    return err
+                setattr(session, key, number)
+    add_map = (
+        ('add_time_seconds', 'time_budget_seconds', 'used_seconds'),
+        ('add_tokens', 'token_budget', 'used_tokens'),
+        ('add_cost_usd', 'cost_budget_usd', 'used_cost_usd'),
+    )
+    for add_key, limit_key, used_key in add_map:
+        if add_key in source and source[add_key] is not None:
+            if limit_key in ('time_budget_seconds', 'token_budget'):
+                delta, err = _parse_non_negative_int(source[add_key], add_key)
+            else:
+                delta, err = _parse_non_negative_float(source[add_key], add_key)
+            if err:
+                return err
+            current = getattr(session, limit_key)
+            if current is None:
+                current = getattr(session, used_key) or 0
+            setattr(session, limit_key, current + delta)
+    if 'budget_policy' in source and source['budget_policy'] is not None:
+        policy = str(source['budget_policy']).strip().lower()
+        if policy not in _VALID_BUDGET_POLICIES:
+            return 'budget_policy must be one of pause/stop'
+        session.budget_policy = policy
     return None
+
+
+def _has_budget_fields(payload):
+    return bool(_budget_source(payload))
+
+
+def _budget_summary(payload):
+    parts = []
+    if payload.get('time_budget_seconds') is not None:
+        parts.append(f"时间 {payload['time_budget_seconds']}s")
+    if payload.get('token_budget') is not None:
+        parts.append(f"Token {payload['token_budget']}")
+    if payload.get('cost_budget_usd') is not None:
+        parts.append(f"费用 ${payload['cost_budget_usd']}")
+    if payload.get('budget_policy'):
+        parts.append(f"策略 {payload['budget_policy']}")
+    return '、'.join(parts) or '清空预算'
+
+
+def _budget_command_payload(session):
+    return {
+        'time_budget_seconds': session.time_budget_seconds,
+        'token_budget': session.token_budget,
+        'cost_budget_usd': session.cost_budget_usd,
+        'budget_policy': session.budget_policy or 'pause',
+    }
 
 
 @client_sessions_bp.route('/client-sessions/register', methods=['POST'])
@@ -405,6 +529,263 @@ def end_client_session(session_key):
         session.to_client_dict(stale_seconds=_stale_seconds()),
         message='Session ended',
     ).to_response()
+
+
+@client_sessions_bp.route('/client-sessions/<session_key>/usage', methods=['POST'])
+@client_sessions_auth_required
+def report_client_session_usage(session_key):
+    """客户端上报用量增量（tokens / 活跃秒数 / 费用），用于预算控制。"""
+    user_id = _current_user_id()
+    session = _find_session(user_id, session_key)
+    if session is None:
+        return ApiResponse.not_found('Client session not found').to_response()
+    data = _json_body()
+    mode = str(data.get('mode') or 'delta').strip().lower()
+    if mode not in ('delta', 'set'):
+        return ApiResponse.error('mode must be delta or set', code=400).to_response()
+
+    parsed = {}
+    for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens',
+                'cache_creation_input_tokens', 'tokens', 'billable_tokens'):
+        if key in data and data.get(key) is not None:
+            number, err = _parse_non_negative_int(data[key], key)
+            if err:
+                return ApiResponse.error(err, code=400).to_response()
+            parsed[key] = number
+    cost, err = _parse_non_negative_float(data.get('cost_usd', 0) or 0, 'cost_usd')
+    if err:
+        return ApiResponse.error(err, code=400).to_response()
+    elapsed, err = _parse_non_negative_float(
+        data.get('elapsed_seconds', 0) or 0, 'elapsed_seconds')
+    if err:
+        return ApiResponse.error(err, code=400).to_response()
+
+    if 'billable_tokens' in parsed:
+        billable = parsed['billable_tokens']
+    elif 'tokens' in parsed:
+        billable = parsed['tokens']
+    else:
+        billable = parsed.get('input_tokens', 0) + parsed.get('output_tokens', 0)
+
+    now = _utcnow()
+    extra = dict(session.extra or {})
+    breakdown = dict(extra.get('usage') or {}) if mode == 'delta' else {}
+    for key in ('input_tokens', 'output_tokens',
+                'cache_read_input_tokens', 'cache_creation_input_tokens'):
+        breakdown[key] = int(breakdown.get(key, 0) or 0) + int(parsed.get(key, 0))
+    extra['usage'] = breakdown
+
+    if mode == 'set':
+        session.used_tokens = billable
+        session.used_seconds = int(round(elapsed))
+        session.used_cost_usd = cost
+    else:
+        session.used_tokens = int(session.used_tokens or 0) + billable
+        session.used_seconds = int(session.used_seconds or 0) + int(round(elapsed))
+        session.used_cost_usd = float(session.used_cost_usd or 0) + cost
+    session.extra = extra
+    session.last_heartbeat_at = now
+    db.session.commit()
+    return ApiResponse.success({
+        'session': session.to_client_dict(stale_seconds=_stale_seconds()),
+        'budget': session.budget_dict(),
+    }, message='Usage recorded').to_response()
+
+
+@client_sessions_bp.route('/client-sessions/<session_key>/events', methods=['GET'])
+@client_sessions_auth_required
+def list_client_session_events(session_key):
+    """按 id 增量拉取会话事件流（前端时间线轮询）。"""
+    user_id = _current_user_id()
+    session = _find_session(user_id, session_key)
+    if session is None:
+        return ApiResponse.not_found('Client session not found').to_response()
+    try:
+        after_id = max(int(request.args.get('after_id', 0)), 0)
+    except (TypeError, ValueError):
+        after_id = 0
+    try:
+        limit = int(request.args.get('limit', 100))
+    except (TypeError, ValueError):
+        limit = 100
+    limit = max(1, min(limit, 200))
+    rows = (
+        ClientSessionEvent.query
+        .filter(ClientSessionEvent.session_id == session.id,
+                ClientSessionEvent.id > after_id)
+        .order_by(ClientSessionEvent.id.asc())
+        .limit(limit + 1)
+        .all()
+    )
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    return ApiResponse.success({
+        'items': [e.to_dict() for e in rows],
+        'last_id': rows[-1].id if rows else after_id,
+        'has_more': has_more,
+    }).to_response()
+
+
+@client_sessions_bp.route('/client-sessions/<session_key>/commands', methods=['POST'])
+@client_sessions_auth_required
+def create_client_session_command(session_key):
+    """平台用户向本地会话下发接管指令：message/interrupt/stop/resume/budget。"""
+    user_id = _current_user_id()
+    session = _find_session(user_id, session_key)
+    if session is None:
+        return ApiResponse.not_found('Client session not found').to_response()
+    if session.is_terminal:
+        return ApiResponse.error(
+            f'session is {session.state}; cannot accept commands', code=409,
+        ).to_response()
+    data = _json_body()
+    kind = str(data.get('kind') or '').strip().lower()
+    if kind not in _VALID_COMMAND_KINDS:
+        return ApiResponse.error(
+            'kind must be one of message/interrupt/stop/resume/budget', code=400,
+        ).to_response()
+    raw_payload = data.get('payload')
+    if raw_payload is None:
+        raw_payload = {}
+    if not isinstance(raw_payload, dict):
+        return ApiResponse.error('payload must be an object', code=400).to_response()
+
+    now = _utcnow()
+    payload = {}
+    event_kind = 'command'
+    event_message = None
+    if kind == 'message':
+        text = raw_payload.get('text')
+        if text is None:
+            text = data.get('message') or data.get('content')
+        text = str(text or '').strip()
+        if not text:
+            return ApiResponse.error('payload.text is required', code=400).to_response()
+        if len(text) > _MAX_MESSAGE_LENGTH:
+            return ApiResponse.error(
+                f'payload.text too long (max {_MAX_MESSAGE_LENGTH})', code=400,
+            ).to_response()
+        payload = {'text': text}
+        event_kind = 'user_message'
+        event_message = text
+    elif kind == 'budget':
+        if not _has_budget_fields(raw_payload):
+            return ApiResponse.error(
+                'budget command requires budget fields', code=400,
+            ).to_response()
+        err = _apply_budget_fields(session, raw_payload)
+        if err:
+            db.session.rollback()
+            return ApiResponse.error(err, code=400).to_response()
+        payload = _budget_command_payload(session)
+        event_message = f"平台更新预算：{_budget_summary(payload)}"
+    elif kind in ('interrupt', 'stop', 'resume'):
+        reason = raw_payload.get('reason') or raw_payload.get('text')
+        if reason:
+            payload = {'reason': str(reason)[:500]}
+        event_message = {
+            'interrupt': '平台发送中断指令',
+            'stop': '平台发送停止指令',
+            'resume': '平台发送恢复指令',
+        }[kind]
+        if payload.get('reason'):
+            event_message = f"{event_message}：{payload['reason']}"
+
+    command = ClientSessionCommand(
+        session_id=session.id,
+        session_key=session.session_key,
+        user_id=user_id,
+        kind=kind,
+        payload=payload,
+        status='pending',
+        created_by=str(user_id),
+    )
+    db.session.add(command)
+    event = ClientSessionEvent(
+        session_id=session.id,
+        session_key=session.session_key,
+        user_id=user_id,
+        kind=event_kind,
+        message=event_message,
+        percent=session.progress_percent,
+        state=session.state,
+        created_by=str(user_id),
+    )
+    db.session.add(event)
+    db.session.commit()
+    return ApiResponse.success({
+        'command': command.to_dict(),
+        'event': event.to_dict(),
+        'session': session.to_client_dict(stale_seconds=_stale_seconds()),
+    }, message='Command queued').to_response()
+
+
+@client_sessions_bp.route('/client-sessions/<session_key>/commands', methods=['GET'])
+@client_sessions_auth_required
+def list_client_session_commands(session_key):
+    """查询指令历史。``consume=1`` 供本地客户端拉取并标记 pending 为 delivered。"""
+    user_id = _current_user_id()
+    session = _find_session(user_id, session_key)
+    if session is None:
+        return ApiResponse.not_found('Client session not found').to_response()
+    try:
+        after_id = max(int(request.args.get('after_id', 0)), 0)
+    except (TypeError, ValueError):
+        after_id = 0
+    try:
+        limit = int(request.args.get('limit', 50))
+    except (TypeError, ValueError):
+        limit = 50
+    limit = max(1, min(limit, 200))
+    consume = request.args.get('consume', '').lower() in ('1', 'true', 'yes')
+    status_filter = (request.args.get('status') or '').strip().lower() or None
+
+    query = ClientSessionCommand.query.filter_by(
+        session_id=session.id, user_id=user_id,
+    ).filter(ClientSessionCommand.id > after_id)
+    if consume:
+        query = query.filter(ClientSessionCommand.status == 'pending')
+    elif status_filter in _VALID_COMMAND_STATUSES:
+        query = query.filter(ClientSessionCommand.status == status_filter)
+    rows = query.order_by(ClientSessionCommand.id.asc()).limit(limit + 1).all()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    if consume and rows:
+        now = _utcnow()
+        for row in rows:
+            row.status = 'delivered'
+            row.delivered_at = now
+        db.session.commit()
+    return ApiResponse.success({
+        'items': [c.to_dict() for c in rows],
+        'last_id': rows[-1].id if rows else after_id,
+        'has_more': has_more,
+    }).to_response()
+
+
+@client_sessions_bp.route(
+    '/client-sessions/<session_key>/commands/<int:command_id>/ack', methods=['POST'])
+@client_sessions_auth_required
+def ack_client_session_command(session_key, command_id):
+    user_id = _current_user_id()
+    session = _find_session(user_id, session_key)
+    if session is None:
+        return ApiResponse.not_found('Client session not found').to_response()
+    command = ClientSessionCommand.query.filter_by(
+        id=command_id, session_id=session.id, user_id=user_id,
+    ).first()
+    if command is None:
+        return ApiResponse.not_found('Command not found').to_response()
+    data = _json_body()
+    status = str(data.get('status') or 'done').strip().lower()
+    if status not in _ACK_STATUSES:
+        return ApiResponse.error('status must be one of done/failed/ignored', code=400).to_response()
+    command.status = status
+    if data.get('result') is not None:
+        command.result = str(data.get('result'))[:4000]
+    command.completed_at = _utcnow()
+    db.session.commit()
+    return ApiResponse.success({'command': command.to_dict()}, message='Command acked').to_response()
 
 
 @client_sessions_bp.route('/client-sessions', methods=['GET'])
