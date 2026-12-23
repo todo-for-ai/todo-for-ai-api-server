@@ -77,9 +77,3 @@ def invalidate_user_caches(user_id, invalidate_dashboard=False):
     except Exception:
         pass
 
-    # 失效 mcp 内存回退缓存
-    try:
-        from api.mcp import project_stats_cache
-        project_stats_cache.pop(f"user:{user_id}", None)
-    except Exception:
-        pass

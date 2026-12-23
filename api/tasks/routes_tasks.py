@@ -18,6 +18,7 @@ from models import (
     UserActivity,
     TaskEventOutbox,
     TaskEvidenceRecord,
+    User,
 )
 from ..base import ApiResponse, paginate_query, paginate_query_fast, validate_json_request, get_request_args
 from core.auth import unified_auth_required, get_current_user
@@ -207,6 +208,7 @@ def create_task():
                 'title', 'content', 'status', 'priority',
                 'due_date', 'tags', 'labels', 'is_ai_task',
                 'assignees', 'mentions', 'dod',
+                'assignee', 'ai_identifier',
                 # 跨机器 / 能力路由：此前不在白名单，前端与 API 传了会被静默丢弃，
                 # 导致「创建时选的能力要求」实际从未生效。
                 *TASK_ROUTING_OPTIONAL_FIELDS
@@ -227,8 +229,9 @@ def create_task():
         if not project:
             return ApiResponse.error("Project not found", 404, error_details={"code": "PROJECT_NOT_FOUND"}).to_response()
 
-        # 验证用户是否有权限在该项目中创建任务
-        if not current_user.can_access_project(project):
+        # 验证用户是否有权限在该项目中创建任务（owner 或具编辑权限的活跃成员）
+        from models import ProjectMember
+        if project.owner_id != current_user.id and not ProjectMember.can(project.id, current_user.id, 'edit'):
             return ApiResponse.error("Permission denied", 403, error_details={"code": "PERMISSION_DENIED"}).to_response()
         
         # 处理日期字段
@@ -279,6 +282,16 @@ def create_task():
         incoming_tags = data.get('labels', data.get('tags', []))
         normalized_tags = _normalize_tags(incoming_tags)
         normalized_assignees = _normalize_participants(data.get('assignees'))
+        assignee_legacy = str(data.get('assignee') or '').strip()
+        if assignee_legacy:
+            assignee_user = User.query.filter(
+                (User.username == assignee_legacy) | (User.email == assignee_legacy)
+            ).first()
+            if assignee_user:
+                candidate = {'type': 'human', 'id': assignee_user.id}
+                if not any(a.get('type') == 'human' and a.get('id') == assignee_user.id
+                           for a in normalized_assignees):
+                    normalized_assignees.append(candidate)
         normalized_mentions = _normalize_participants(data.get('mentions'))
         _ensure_labels_for_tags(current_user, project.id, normalized_tags)
 
@@ -296,6 +309,7 @@ def create_task():
             mentions=normalized_mentions,
             revision=1,
             is_ai_task=data.get('is_ai_task', False),
+            creator_identifier=data.get('ai_identifier'),
             dod=dod_normalized,
             **routing_fields,
             creator_id=current_user.id,  # 设置创建者ID

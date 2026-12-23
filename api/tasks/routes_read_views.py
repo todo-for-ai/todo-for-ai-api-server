@@ -68,6 +68,8 @@ def list_task_evidence(task_id):
 
         return ApiResponse.success(
             {
+                'task_id': task.id,
+                'task_status': task.status.value if task.status else None,
                 'dod': task.dod or [],
                 'evidence': [item.to_dict() for item in items],
             },

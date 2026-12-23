@@ -383,31 +383,27 @@ class TestProjectMembership:
         assert body["items"][0]["role"] == "owner"
         assert body["items"][0]["user_id"] == owner["user"].id
 
-    def test_mcp_project_tools_include_shared_projects(self, client, owner, alice, _isolated_app):
-        from flask import g
-        from api.mcp.handlers.project_tools import get_project_info, list_user_projects
-
+    def test_rest_project_views_include_shared_projects(self, client, owner, alice):
         project = _create_project(
-            client, owner["headers"], name="Shared MCP Project", tags=["mcp"],
+            client, owner["headers"], name="Shared REST Project", tags=["rest"],
             default_branch="dev",
         )
         pid = project["id"]
         assert _invite(client, owner["headers"], pid, alice["user"].email, "member").status_code == 200
 
-        with _isolated_app.test_request_context():
-            g.current_user = alice["user"]
-            listed = list_user_projects({})
-            assert "projects" in listed
-            mcp_project = next(p for p in listed["projects"] if p["id"] == pid)
-            assert mcp_project["tags"] == ["mcp"]
-            assert mcp_project["default_branch"] == "dev"
-            assert mcp_project["member_count"] == 2
-            assert mcp_project["owner"]["id"] == owner["user"].id
+        listed = _listed_projects(client, alice["headers"])
+        shared = next(p for p in listed if p["id"] == pid)
+        assert shared["tags"] == ["rest"]
+        assert shared["default_branch"] == "dev"
+        assert shared["member_count"] == 2
+        assert shared["owner"]["id"] == owner["user"].id
 
-            info = get_project_info({"project_id": pid})
-            assert info["id"] == pid
-            assert info["tags"] == ["mcp"]
-            assert info["member_count"] == 2
+        info = client.get(
+            f"{BASE_URL}/projects/{pid}", headers=alice["headers"]
+        ).get_json()["data"]
+        assert info["id"] == pid
+        assert info["tags"] == ["rest"]
+        assert info["member_count"] == 2
 
     def test_legacy_agents_member_routes_respect_rank_and_status(self, client, owner, alice):
         project = _create_project(client, owner["headers"])
