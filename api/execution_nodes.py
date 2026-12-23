@@ -23,6 +23,7 @@ from .base import ApiResponse, validate_json_request
 from .agent_common import agent_session_required, write_agent_audit
 from core.auth import unified_auth_required, get_current_user
 from services.execution_nodes import normalize_placement, mark_node_online, placement_fit
+from services.project_access import accessible_user_agents
 
 
 execution_nodes_bp = Blueprint('execution_nodes', __name__)
@@ -228,9 +229,7 @@ def get_task_placement(task_id):
     if not user.can_access_project(task.project):
         return ApiResponse.forbidden('Access denied').to_response()
 
-    candidates = Agent.query.filter(
-        Agent.owner_id == user.id,
-    ).limit(50).all()
+    candidates = accessible_user_agents(user)[:50]
     return ApiResponse.success({
         'task_id': task.id,
         'placement': normalize_placement(task.placement or {}),

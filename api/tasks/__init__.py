@@ -21,5 +21,7 @@ from . import routes_runtime_events  # noqa: E402,F401
 from . import routes_agent_budget  # noqa: E402,F401
 from . import routes_agent_loop  # noqa: E402,F401
 from . import routes_task_graph  # noqa: E402,F401
+from . import task_analytics  # noqa: E402,F401
+from . import task_completion  # noqa: E402,F401
 
 __all__ = ['tasks_bp', 'tasks_list_fallback_cache']

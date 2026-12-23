@@ -23,6 +23,7 @@ from ._shared import (
     get_request_args,
     unified_auth_required,
     get_current_user,
+    accessible_user_project_ids,
 )
 
 
@@ -47,11 +48,12 @@ def task_completion_by_project():
 
     since = datetime.utcnow() - timedelta(days=days)
 
+    project_ids = accessible_user_project_ids(user)
     rows = (
         Task.query
         .join(Project)
         .filter(
-            Project.owner_id == user.id,
+            Task.project_id.in_(list(project_ids)),
             Task.status == TaskStatus.DONE,
             Task.completed_at.isnot(None),
             Task.completed_at >= since,
@@ -124,11 +126,13 @@ def task_completion_by_assignee():
 
     from models.agent import TaskAssignment, TaskAssignmentState, Agent
 
+    project_ids = accessible_user_project_ids(user)
     rows = (
         TaskAssignment.query
         .join(Agent)
+        .join(Task, TaskAssignment.task_id == Task.id)
         .filter(
-            Agent.owner_id == user.id,
+            Task.project_id.in_(list(project_ids)),
             TaskAssignment.state == TaskAssignmentState.DONE,
             TaskAssignment.completed_at.isnot(None),
             TaskAssignment.completed_at >= since,
@@ -193,7 +197,7 @@ def task_completion_by_priority():
         days = 30
 
     since = datetime.utcnow() - timedelta(days=days)
-    project_ids = [p.id for p in Project.query.filter_by(owner_id=user.id).with_entities(Project.id).all()]
+    project_ids = list(accessible_user_project_ids(user))
     if not project_ids:
         return ApiResponse.success({"priorities": [], "total": 0}).to_response()
 
@@ -267,7 +271,7 @@ def task_completion_rate_by_project():
         limit = 10
 
     since = datetime.utcnow() - timedelta(days=days)
-    project_ids = [p.id for p in Project.query.filter_by(owner_id=user.id).with_entities(Project.id).all()]
+    project_ids = list(accessible_user_project_ids(user))
     if not project_ids:
         return ApiResponse.success({"projects": [], "total_tasks": 0, "total_done": 0}).to_response()
 
@@ -342,10 +346,13 @@ def task_completion_forecast():
 
     since = datetime.utcnow() - timedelta(days=days)
 
+    project_ids = list(accessible_user_project_ids(user))
+    scope = db.or_(Task.project_id.in_(project_ids), Task.owner_id == user.id)
+
     # Count done tasks per day in window
     done_rows = (
         Task.query
-        .filter(Task.owner_id == user.id, Task.status == TaskStatus.DONE, Task.updated_at >= since)
+        .filter(scope, Task.status == TaskStatus.DONE, Task.updated_at >= since)
         .with_entities(func.date(Task.updated_at).label("d"), func.count().label("cnt"))
         .group_by(func.date(Task.updated_at))
         .all()
@@ -358,7 +365,7 @@ def task_completion_forecast():
     # Count remaining tasks by status and priority
     remaining = (
         Task.query
-        .filter(Task.owner_id == user.id, ~Task.status.in_([TaskStatus.DONE, TaskStatus.CANCELLED]))
+        .filter(scope, ~Task.status.in_([TaskStatus.DONE, TaskStatus.CANCELLED]))
         .with_entities(Task.status, Task.priority, func.count().label("cnt"))
         .group_by(Task.status, Task.priority)
         .all()
@@ -437,16 +444,18 @@ def task_comment_sentiment_trend():
     since = datetime.utcnow() - timedelta(days=days)
 
     from models.agent import TaskEvent
+    project_ids = list(accessible_user_project_ids(user))
+    task_ids = db.session.query(Task.id).filter(Task.project_id.in_(project_ids))
     comments = (
         TaskEvent.query
         .filter(
-            TaskEvent.owner_id == user.id,
+            TaskEvent.task_id.in_(task_ids),
             TaskEvent.event_type == "comment",
             TaskEvent.created_at >= since,
         )
         .with_entities(
             func.date(TaskEvent.created_at).label("event_date"),
-            TaskEvent.content,
+            TaskEvent.payload,
         )
         .all()
     )
@@ -455,7 +464,8 @@ def task_comment_sentiment_trend():
     negative_words = {"失败", "问题", "bug", "错", "崩溃", "超时", "拒绝", "阻塞", "错误", "异常", "报错"}
 
     day_data = {}  # date -> {positive, negative, neutral}
-    for event_date, content in comments:
+    for event_date, payload in comments:
+        content = (payload or {}).get("content", "") if isinstance(payload, dict) else ""
         date_str = event_date.isoformat() if hasattr(event_date, 'isoformat') else str(event_date)
         if date_str not in day_data:
             day_data[date_str] = {"positive": 0, "negative": 0, "neutral": 0}

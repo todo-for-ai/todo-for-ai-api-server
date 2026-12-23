@@ -619,3 +619,63 @@ class TestSharedProjectAgentCollaboration:
             f"{BASE}/agents/{world['ws_agent'].id}/cross-project",
             headers=outsider_headers,
         ).status_code == 404
+
+
+class TestAnalyticsAndPlacementSharedScope:
+    """第三批：任务统计 / 能力分析 / 工作流分析 / 放置候选 / 审计日志按共享项目开放。"""
+
+    def test_task_stats_and_completion_scope(self, client, world):
+        p = world["project"]
+        mh = world["member_headers"]
+        oh = world["outsider_headers"]
+
+        stats = client.get(f"{BASE}/tasks/stats", headers=mh)
+        assert stats.status_code == 200, stats.get_json()
+        assert stats.get_json()["data"]["total"] >= 2
+        assert client.get(f"{BASE}/tasks/stats", headers=oh).get_json()["data"]["total"] == 0
+
+        by_project = client.get(f"{BASE}/tasks/completion-by-project", headers=mh)
+        assert by_project.status_code == 200
+        data = by_project.get_json()["data"]
+        assert isinstance(data.get("series"), list)
+
+        for path in (
+            "/tasks/completion-by-assignee",
+            "/tasks/completion-by-priority",
+            "/tasks/completion-rate-by-project",
+            "/tasks/completion-forecast",
+            "/tasks/overdue-trend",
+            "/tasks/overdue-by-assignee",
+            "/tasks/priority-trend",
+            "/tasks/dependency-chain",
+            "/tasks/rework-analysis",
+        ):
+            resp = client.get(f"{BASE}{path}", headers=mh)
+            assert resp.status_code == 200, (path, resp.get_json())
+
+    def test_capability_and_workflow_analytics_shared_scope(self, client, world):
+        mh = world["member_headers"]
+        for path in (
+            "/agents/capability-gap-analysis",
+            "/agents/skill-matching",
+            "/agents/specialization-evolution",
+            "/agents/capability-supply-demand",
+            "/agents/workflows/run-trend",
+            "/agents/workflows/success-rate-by-workflow",
+            "/agents/workflows/similarity-matrix",
+            "/agents/workflows/step-duration-histogram",
+            "/agents/workflows/step-bottleneck-timeline",
+            "/agents/workflows/structural-complexity",
+        ):
+            resp = client.get(f"{BASE}{path}", headers=mh)
+            assert resp.status_code == 200, (path, resp.get_json())
+
+    def test_placement_candidates_include_shared_project_agents(self, client, world):
+        t = world["task"]
+        resp = client.get(f"{BASE}/tasks/{t.id}/placement", headers=world["member_headers"])
+        assert resp.status_code == 200, resp.get_json()
+        ids = {c["agent_id"] for c in resp.get_json()["data"]["candidates"]}
+        assert world["ws_agent"].id in ids
+        assert client.get(
+            f"{BASE}/tasks/{t.id}/placement", headers=world["outsider_headers"]
+        ).status_code == 403

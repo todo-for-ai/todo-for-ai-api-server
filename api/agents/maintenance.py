@@ -56,6 +56,7 @@ from ._workflow_helpers import _advance_workflow, _maybe_finish_sandboxed_execut
 from .conflicts import _AUTO_SAFE_STRATEGIES, _detect_assignment_stale, _detect_duplicate_claims, _detect_protocol_deadlock
 from .dashboard import _compute_next_fire
 from .workflow.conditions import _apply_runtime_overrides
+from services.project_access import accessible_user_project_ids
 from models.agent_core import AGENT_OFFLINE_AFTER_SECONDS
 
 @agents_bp.route("/maintenance/escalate-overdue", methods=["POST"])
@@ -98,7 +99,7 @@ def list_audit_logs():
     query = AuditLog.query.filter(
         or_(
             AuditLog.actor_user_id == user.id,
-            AuditLog.project_id.in_([p.id for p in Project.query.filter_by(owner_id=user.id).all()]),
+            AuditLog.project_id.in_(list(accessible_user_project_ids(user))),
         )
     )
 

@@ -20,8 +20,23 @@ from .._shared import (
     WorkflowRun,
     WorkflowStep,
     WorkflowStepRun,
+    accessible_user_agents,
+    accessible_user_project_ids,
 )
 
+
+def _run_scope(user):
+    project_ids = list(accessible_user_project_ids(user))
+    if project_ids:
+        return db.or_(WorkflowRun.owner_id == user.id, WorkflowRun.project_id.in_(project_ids))
+    return WorkflowRun.owner_id == user.id
+
+
+def _workflow_ids_for_user(user):
+    ids = {wf.id for wf in Workflow.query.filter(Workflow.owner_id == user.id).with_entities(Workflow.id).all()}
+    rows = WorkflowRun.query.filter(_run_scope(user)).with_entities(WorkflowRun.workflow_id).all()
+    ids.update(int(row[0]) for row in rows if row[0] is not None)
+    return ids
 
 @agents_bp.route("/workflows/similarity-matrix", methods=["GET"])
 @unified_auth_required
@@ -51,11 +66,8 @@ def workflow_similarity_matrix():
     since = datetime.utcnow() - timedelta(days=days)
 
     # Find workflows with completed runs
-    workflows = (
-        Workflow.query
-        .filter(Workflow.owner_id == user.id)
-        .all()
-    )
+    wf_ids = _workflow_ids_for_user(user)
+    workflows = Workflow.query.filter(Workflow.id.in_(list(wf_ids))).all() if wf_ids else []
 
     results = []
     for wf in workflows:
@@ -64,7 +76,7 @@ def workflow_similarity_matrix():
             WorkflowRun.query
             .filter(
                 WorkflowRun.workflow_id == wf.id,
-                WorkflowRun.owner_id == user.id,
+                _run_scope(user),
                 WorkflowRun.finished_at.isnot(None),
                 WorkflowRun.finished_at >= since,
             )
@@ -169,22 +181,20 @@ def workflow_step_duration_histogram():
 
     since = datetime.utcnow() - timedelta(days=days)
 
-    # Get completed steps with duration
-    from models.agent import WorkflowRunStep
+    # Get completed steps with duration（按可访问用户/共享项目的 WorkflowRun 范围）
     steps = (
-        WorkflowRunStep.query
-        .join(AgentRun, WorkflowRunStep.run_id == AgentRun.id)
-        .join(Agent, AgentRun.agent_id == Agent.id)
+        WorkflowStepRun.query
+        .join(WorkflowRun, WorkflowStepRun.run_id == WorkflowRun.id)
         .filter(
-            Agent.owner_id == user.id,
-            WorkflowRunStep.completed_at >= since,
-            WorkflowRunStep.completed_at != None,
-            WorkflowRunStep.started_at != None,
+            _run_scope(user),
+            WorkflowStepRun.finished_at >= since,
+            WorkflowStepRun.finished_at != None,
+            WorkflowStepRun.started_at != None,
         )
         .with_entities(
-            WorkflowRunStep.step_key,
-            WorkflowRunStep.started_at,
-            WorkflowRunStep.completed_at,
+            WorkflowStepRun.step_key,
+            WorkflowStepRun.started_at,
+            WorkflowStepRun.finished_at,
         )
         .all()
     )
@@ -247,7 +257,7 @@ def workflow_step_bottleneck_timeline():
         WorkflowStepRun.query
         .join(WorkflowRun, WorkflowStepRun.run_id == WorkflowRun.id)
         .filter(
-            WorkflowRun.owner_id == user.id,
+            _run_scope(user),
             WorkflowStepRun.started_at >= since,
             WorkflowStepRun.started_at.isnot(None),
             WorkflowStepRun.finished_at.isnot(None),
@@ -330,7 +340,8 @@ def workflow_structural_complexity():
                 return []
         return [str(x) for x in raw] if isinstance(raw, list) else []
 
-    workflows = Workflow.query.filter_by(owner_id=user.id, is_active=True).all()
+    wf_ids = _workflow_ids_for_user(user)
+    workflows = Workflow.query.filter(Workflow.id.in_(list(wf_ids)), Workflow.is_active == True).all() if wf_ids else []
 
     results = []
     for wf in workflows:
