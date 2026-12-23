@@ -265,40 +265,52 @@ def agent_task_handoff_stats():
     handoffs = (
         AuditLog.query
         .filter(
-            _audit_project_scope(user, AuditLog.owner_id),
-            AuditLog.action == "agent.handoff",
+            _audit_project_scope(user, AuditLog.actor_user_id),
+            AuditLog.action == "task.handoff",
             AuditLog.created_at >= since,
         )
         .order_by(AuditLog.created_at.desc())
         .all()
     )
 
-    pair_data = {}  # (from, to) -> {count, durations}
+    parsed = []
+    agent_ids = set()
     for h in handoffs:
-        details = h.details if isinstance(h.details, dict) else {}
-        from_agent = details.get("from_agent", "unknown")
-        to_agent = details.get("to_agent", "unknown")
-        dur = details.get("duration_seconds")
+        details = h.detail if isinstance(h.detail, dict) else {}
+        from_agent = details.get("from_agent_id", details.get("from_agent"))
+        to_agent = details.get("to_agent_id", details.get("to_agent"))
+        if from_agent is None and to_agent is None:
+            continue
+        parsed.append((from_agent, to_agent))
+        for aid in (from_agent, to_agent):
+            if isinstance(aid, int):
+                agent_ids.add(aid)
 
+    id_name_map = {}
+    if agent_ids:
+        id_name_map = dict(
+            Agent.query.filter(Agent.id.in_(agent_ids)).with_entities(Agent.id, Agent.name).all()
+        )
+
+    def _label(value):
+        if value is None:
+            return "unknown"
+        return id_name_map.get(value, str(value))
+
+    pair_data = {}  # (from, to) -> count
+    for from_agent, to_agent in parsed:
         key = (from_agent, to_agent)
-        if key not in pair_data:
-            pair_data[key] = {"count": 0, "durations": []}
-        pair_data[key]["count"] += 1
-        if dur is not None:
-            pair_data[key]["durations"].append(float(dur))
+        pair_data[key] = pair_data.get(key, 0) + 1
 
-    sorted_pairs = sorted(pair_data.items(), key=lambda kv: kv[1]["count"], reverse=True)[:limit]
+    sorted_pairs = sorted(pair_data.items(), key=lambda kv: kv[1], reverse=True)[:limit]
 
     results = []
-    for (from_a, to_a), data in sorted_pairs:
-        avg_dur = None
-        if data["durations"]:
-            avg_dur = round(sum(data["durations"]) / len(data["durations"]), 1)
+    for (from_a, to_a), count in sorted_pairs:
         results.append({
-            "from_agent": from_a,
-            "to_agent": to_a,
-            "count": data["count"],
-            "avg_duration_seconds": avg_dur,
+            "from_agent": _label(from_a),
+            "to_agent": _label(to_a),
+            "count": count,
+            "avg_duration_seconds": None,
         })
 
     return ApiResponse.success({"handoffs": results, "days": days}).to_response()

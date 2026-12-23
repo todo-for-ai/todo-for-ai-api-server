@@ -14,6 +14,9 @@ agents_bp = Blueprint("agents", __name__)
 # ── Submodule imports (side-effect: registers routes on agents_bp) ──
 from . import _core  # noqa: E402  (must come after agents_bp definition)
 from . import analytics  # noqa: E402
+# `analytics` 同时存在同名包目录与兼容 shim 文件，导入落到空的包 __init__，
+# 需显式加载 overview 模块才能注册 task-allocation-fairness / workload-forecast。
+from .analytics import overview as _analytics_overview  # noqa: E402,F401
 from . import analytics_capability  # noqa: E402
 from . import analytics_collaboration  # noqa: E402
 from . import channels  # noqa: E402

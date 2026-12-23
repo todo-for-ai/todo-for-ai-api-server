@@ -59,6 +59,10 @@ def _sse_stream(user_id: int, last_event_id: int | None):
     buf = _get_buffer(user_id)
     sent = 0
 
+    # 立即输出初始注释，确保响应头/首字节立刻到达客户端，
+    # 避免队列为空时 gunicorn/nginx 阻塞到首个 keepalive（30s）。
+    yield ": connected\n\n"
+
     while True:
         # Drain everything currently in the queue
         while buf["queue"]:
