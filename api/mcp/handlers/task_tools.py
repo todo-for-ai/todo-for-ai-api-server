@@ -8,6 +8,8 @@ from models import (
     AgentTaskEvent,
     ContextRule,
     Project,
+    ProjectMember,
+    ProjectMemberStatus,
     Task,
     TaskEvidenceRecord,
     User,
@@ -34,12 +36,44 @@ def _accessible_tasks_scope(user_id):
     自己创建的 / 自己拥有的 / 自己项目里的 / assignees 指派给自己的。
     assignees 是 JSON 列，先用 LIKE 粗筛（MySQL/SQLite 通用），再在 Python 侧精确校验。
     """
+    accessible_project_ids = _accessible_project_ids(user_id)
     return or_(
         Task.creator_id == user_id,
         Task.owner_id == user_id,
-        Task.project_id.in_(db.session.query(Project.id).filter_by(owner_id=user_id)),
+        Task.project_id.in_(accessible_project_ids),
         Task.assignees.like(f'%"id": {user_id}%'),
     )
+
+
+def _accessible_project_ids(user_id):
+    """用户拥有或作为活跃成员参与的项目 ID 子查询。"""
+    member_project_ids = db.session.query(ProjectMember.project_id).filter(
+        ProjectMember.user_id == user_id,
+        ProjectMember.status == ProjectMemberStatus.ACTIVE,
+    )
+    return db.session.query(Project.id).filter(
+        or_(Project.owner_id == user_id, Project.id.in_(member_project_ids))
+    )
+
+
+def _can_access_project(user_id, project):
+    if not project:
+        return False
+    if project.owner_id == user_id:
+        return True
+    return db.session.query(ProjectMember.id).filter(
+        ProjectMember.project_id == project.id,
+        ProjectMember.user_id == user_id,
+        ProjectMember.status == ProjectMemberStatus.ACTIVE,
+    ).first() is not None
+
+
+def _can_edit_project(user_id, project):
+    if not project:
+        return False
+    if project.owner_id == user_id:
+        return True
+    return ProjectMember.can(project.id, user_id, "edit")
 
 
 def _assignee_matches_user(assignees, user_id):
@@ -115,8 +149,8 @@ def list_my_tasks(arguments):
         if task.creator_id != g.current_user.id \
                 and task.owner_id != g.current_user.id \
                 and not _assignee_matches_user(task.assignees, g.current_user.id):
-            project_owner = db.session.query(Project.owner_id).filter_by(id=task.project_id).scalar()
-            if project_owner != g.current_user.id:
+            project = Project.query.get(task.project_id)
+            if not _can_access_project(g.current_user.id, project):
                 continue
         task_dict = task.to_dict()
         project = Project.query.get(task.project_id)
@@ -173,8 +207,8 @@ def search_tasks(arguments):
         if task.creator_id != g.current_user.id \
                 and task.owner_id != g.current_user.id \
                 and not _assignee_matches_user(task.assignees, g.current_user.id):
-            project_owner = db.session.query(Project.owner_id).filter_by(id=task.project_id).scalar()
-            if project_owner != g.current_user.id:
+            project = Project.query.get(task.project_id)
+            if not _can_access_project(g.current_user.id, project):
                 continue
         task_dict = task.to_dict()
         project = Project.query.get(task.project_id)
@@ -360,15 +394,15 @@ def get_project_tasks_by_name(arguments):
     project = Project.query.filter_by(name=project_name).first()
     if not project:
         # 只返回当前用户有权限访问的项目
-        user_projects = Project.query.filter_by(owner_id=g.current_user.id).all()
+        user_projects = db.session.query(Project).filter(Project.id.in_(_accessible_project_ids(g.current_user.id))).all()
         return {
             'error': f'Project "{project_name}" not found',
             'available_projects': [p.name for p in user_projects]
         }
 
-    # 检查权限 - 只能访问自己创建的项目
-    if project.owner_id != g.current_user.id:
-        return {'error': 'Access denied: You can only access your own projects'}
+    # 检查权限 - 项目所有者或活跃成员可访问
+    if not _can_access_project(g.current_user.id, project):
+        return {'error': 'Access denied: You are not a member of this project'}
 
     # 获取任务
     query = Task.query.filter_by(project_id=project.id)
@@ -410,12 +444,10 @@ def get_task_by_id(arguments):
     if not task:
         return {'error': f'Task with ID {task_id} not found'}
 
-    # 检查权限 - 只能访问自己创建的任务或自己项目中的任务
-    if task.creator_id != g.current_user.id:
-        # 检查是否是项目创建者
-        project = Project.query.get(task.project_id)
-        if not project or project.owner_id != g.current_user.id:
-            return {'error': 'Access denied: You can only access your own tasks'}
+    # 检查权限 - 任务创建者、指派对象，或可访问项目中的任务
+    access_error = _task_access_error(task)
+    if access_error:
+        return access_error
 
     # 获取项目信息
     project = Project.query.get(task.project_id)
@@ -480,9 +512,9 @@ def submit_task_feedback(arguments):
     if not project or project.name != project_name:
         return {'error': f'Task {task_id} does not belong to project "{project_name}"'}
 
-    # 检查权限 - 只能修改自己创建的任务或自己项目中的任务
-    if task.creator_id != g.current_user.id and project.owner_id != g.current_user.id:
-        return {'error': 'Access denied: You can only modify your own tasks'}
+    # 检查权限 - 任务创建者或具有项目编辑权限的成员
+    if task.creator_id != g.current_user.id and not _can_edit_project(g.current_user.id, project):
+        return {'error': 'Access denied: You can only modify your own tasks or project tasks'}
 
     # 跟踪状态变更（Enum 列取 .value 比较：str(枚举) 是 "TaskStatus.XXX"，
     # 与请求里的 value 字符串永不相等，会把每次反馈都误判为状态变更）
@@ -563,9 +595,9 @@ def create_task(arguments):
     if not project:
         return {'error': f'Project with ID {project_id} not found'}
 
-    # 检查权限 - 只能在自己创建的项目中创建任务
-    if project.owner_id != g.current_user.id:
-        return {'error': 'Access denied: You can only create tasks in your own projects'}
+    # 检查权限 - 项目所有者或具有编辑权限的活跃成员
+    if not _can_edit_project(g.current_user.id, project):
+        return {'error': 'Access denied: You need edit access to create tasks in this project'}
 
     # 验证状态值
     valid_statuses = ['todo', 'in_progress', 'review', 'done', 'cancelled']
@@ -666,11 +698,14 @@ def create_task(arguments):
 
 
 def _task_access_error(task):
-    """MCP 侧任务访问检查（与 get_task_by_id 保持一致）。"""
-    if task.creator_id != g.current_user.id:
-        project = Project.query.get(task.project_id)
-        if not project or project.owner_id != g.current_user.id:
-            return {'error': 'Access denied: You can only access your own tasks'}
+    """MCP 侧任务访问检查：创建者、指派对象，或可访问项目成员均可访问。"""
+    if task.creator_id == g.current_user.id or task.owner_id == g.current_user.id:
+        return None
+    if _assignee_matches_user(task.assignees, g.current_user.id):
+        return None
+    project = Project.query.get(task.project_id)
+    if not _can_access_project(g.current_user.id, project):
+        return {'error': 'Access denied: You can only access your own tasks or project tasks'}
     return None
 
 

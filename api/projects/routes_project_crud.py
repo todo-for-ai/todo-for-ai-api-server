@@ -25,7 +25,7 @@ from .project_fields import (
 from api.organizations.events import record_organization_event
 
 _PROJECT_PROFILE_FIELDS = [
-    'tech_stack', 'claude_md', 'feishu_group_linked',
+    'tech_stack', 'tags', 'default_branch', 'claude_md', 'feishu_group_linked',
     'feishu_chat_id', 'feishu_group_name', 'urls',
 ]
 
@@ -111,6 +111,8 @@ def create_project():
             production_url=data.get('production_url', ''),
             project_context=data.get('project_context', ''),
             tech_stack=profile.get('tech_stack', []),
+            tags=profile.get('tags', []),
+            default_branch=profile.get('default_branch', 'main'),
             claude_md=profile.get('claude_md', ''),
             feishu_group_linked=profile.get('feishu_group_linked', False),
             feishu_chat_id=profile.get('feishu_chat_id'),

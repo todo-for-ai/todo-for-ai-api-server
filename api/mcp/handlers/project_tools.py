@@ -2,10 +2,22 @@ import time
 from datetime import datetime
 
 from flask import g
+from sqlalchemy import or_
 
-from models import ContextRule, Project, Task, TaskStatus, db
+from models import ContextRule, Project, ProjectMember, ProjectMemberStatus, Task, TaskStatus, db
 
 from ..shared import _get_project_stats_cache, _set_project_stats_cache, sanitize_input
+
+
+def _accessible_projects_query(user_id):
+    """当前用户拥有或作为 ACTIVE 成员参与的项目查询。"""
+    member_project_ids = db.session.query(ProjectMember.project_id).filter(
+        ProjectMember.user_id == user_id,
+        ProjectMember.status == ProjectMemberStatus.ACTIVE,
+    )
+    return Project.query.filter(
+        or_(Project.owner_id == user_id, Project.id.in_(member_project_ids))
+    )
 
 
 def get_project_info(arguments):
@@ -57,9 +69,9 @@ def get_project_info(arguments):
     })
 
     if not project:
-        # 只返回当前用户有权限访问的项目
+        # 只返回当前用户有权限访问的项目（含作为活跃成员参与的项目）
         user_projects_query_start = time.time()
-        user_projects = Project.query.filter_by(owner_id=g.current_user.id).all()
+        user_projects = _accessible_projects_query(g.current_user.id).all()
         user_projects_query_duration = time.time() - user_projects_query_start
 
         identifier = f'ID {project_id}' if project_id else f'name "{project_name}"'
@@ -77,8 +89,8 @@ def get_project_info(arguments):
             'available_projects': [{'id': p.id, 'name': p.name} for p in user_projects]
         }
 
-    # 检查权限 - 只能访问自己创建的项目
-    if project.owner_id != g.current_user.id:
+    # 检查权限 - 项目所有者或活跃成员可访问
+    if not ProjectMember.can(project.id, g.current_user.id, "view"):
         current_app.logger.warning(f"[GET_PROJECT_INFO_ACCESS_DENIED] {func_id} Access denied", extra={
             'func_id': func_id,
             'project_id': project.id,
@@ -86,7 +98,7 @@ def get_project_info(arguments):
             'project_owner_id': project.owner_id,
             'current_user_id': g.current_user.id
         })
-        return {'error': 'Access denied: You can only access your own projects'}
+        return {'error': 'Access denied: You are not a member of this project'}
 
     try:
         # 获取项目统计信息
@@ -163,12 +175,16 @@ def get_project_info(arguments):
             'production_url': project.production_url,
             'project_context': project.project_context,
             'tech_stack': list(project.tech_stack or []),
+            'tags': list(project.tags or []),
+            'default_branch': project.default_branch or 'main',
             'claude_md': project.claude_md or '',
             'urls': [item.to_dict() for item in project.urls],
             'feishu_group_linked': bool(project.feishu_group_linked),
             'feishu_chat_id': project.feishu_chat_id,
             'feishu_group_name': project.feishu_group_name,
             'owner_id': project.owner_id,
+            'owner': project.owner.to_public_dict() if project.owner else None,
+            'member_count': project.get_member_count(),
             'created_at': project.created_at.isoformat(),
             'updated_at': project.updated_at.isoformat(),
             'total_tasks': total_tasks,
@@ -238,9 +254,9 @@ def list_user_projects(arguments):
             'user_id': g.current_user.id
         })
 
-        # 构建查询 - 只返回当前用户拥有的项目
+        # 构建查询 - 返回当前用户拥有或作为活跃成员参与的项目
         query_start_time = time.time()
-        query = Project.query.filter_by(owner_id=g.current_user.id)
+        query = _accessible_projects_query(g.current_user.id)
 
         # 根据状态筛选
         if status_filter == 'active':
@@ -369,12 +385,16 @@ def list_user_projects(arguments):
                 'production_url': project.production_url,
                 'project_context': project.project_context,
                 'tech_stack': list(project.tech_stack or []),
+                'tags': list(project.tags or []),
+                'default_branch': project.default_branch or 'main',
                 'claude_md': project.claude_md or '',
                 'urls': [item.to_dict() for item in project.urls],
                 'feishu_group_linked': bool(project.feishu_group_linked),
                 'feishu_chat_id': project.feishu_chat_id,
                 'feishu_group_name': project.feishu_group_name,
                 'owner_id': project.owner_id,
+                'owner': project.owner.to_public_dict() if project.owner else None,
+                'member_count': project.get_member_count(),
                 'created_at': project.created_at.isoformat(),
                 'updated_at': project.updated_at.isoformat(),
                 'last_activity_at': project.last_activity_at.isoformat() if project.last_activity_at else None
