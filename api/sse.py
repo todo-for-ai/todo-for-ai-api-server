@@ -20,7 +20,7 @@ from datetime import datetime
 
 from flask import Blueprint, Response, request
 
-from core.auth import get_current_user, unified_auth_required
+from core.auth import get_current_user, unified_sse_auth_required
 
 sse_bp = Blueprint("sse", __name__)
 
@@ -78,7 +78,7 @@ def _sse_stream(user_id: int, last_event_id: int | None):
 
 
 @sse_bp.route("/collaboration", methods=["GET"])
-@unified_auth_required
+@unified_sse_auth_required
 def collaboration_stream():
     """SSE endpoint: real-time collaboration event stream for the current user.
 
