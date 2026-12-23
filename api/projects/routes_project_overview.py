@@ -10,7 +10,7 @@
 
 from datetime import datetime, timedelta
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 
 from models import (
     db,
@@ -66,7 +66,8 @@ def get_project_overview(project_id: int):
             return ApiResponse.error(
                 "Project not found", 404, error_details={"code": "PROJECT_NOT_FOUND"}
             ).to_response()
-        if not current_user.can_access_project(project):
+        from services.project_access import agent_can_edit_project, agent_project_access, user_can_view_project
+        if not user_can_view_project(current_user, project):
             return ApiResponse.error(
                 "Access denied", 403, error_details={"code": "PERMISSION_DENIED"}
             ).to_response()
@@ -88,106 +89,120 @@ def get_project_overview(project_id: int):
             for row in db.session.query(Task.id).filter(Task.project_id == project_id).all()
         ]
 
-        # ── 项目可见 Agent（工作区内，allowed_project_ids 语义与
-        #    agent_runtime_pull._resolve_accessible_project_ids 一致）──
+        # ── 项目可见 Agent：工作区 Agent + 项目成员名下获授权 Agent ──
+        from models import ProjectMember, ProjectMemberStatus
         agents_payload = []
+        candidate_agents = {}
         if project.organization_id:
-            workspace_agents = (
-                Agent.query.filter(Agent.workspace_id == project.organization_id).all()
-            )
-            visible_agents = [
-                agent
-                for agent in workspace_agents
-                if not agent.allowed_project_ids
-                or project_id in (agent.allowed_project_ids or [])
-            ]
-
-            # 本项目任务上的运行（近 _RUN_WINDOW_DAYS，聚合在 Python 侧完成，
-            # 量级为单项目任务运行数，设上限兜底）
-            since = datetime.utcnow() - timedelta(days=_RUN_WINDOW_DAYS)
-            runs = (
-                AgentRun.query.filter(
-                    AgentRun.task_id.in_(project_task_ids or [0]),
-                    AgentRun.created_at >= since,
+            for agent in Agent.query.filter(
+                Agent.workspace_id == project.organization_id
+            ).all():
+                candidate_agents[agent.id] = agent
+        member_user_ids = {project.owner_id}
+        for row in ProjectMember.query.filter_by(
+            project_id=project_id, status=ProjectMemberStatus.ACTIVE
+        ).all():
+            member_user_ids.add(row.user_id)
+        if member_user_ids:
+            for agent in Agent.query.filter(
+                or_(
+                    Agent.owner_id.in_(member_user_ids),
+                    Agent.creator_user_id.in_(member_user_ids),
                 )
-                .order_by(AgentRun.created_at.desc())
-                .limit(_RUN_SCAN_CAP)
-                .all()
-            )
+            ).all():
+                candidate_agents.setdefault(agent.id, agent)
+        visible_agents = [
+            agent for agent in candidate_agents.values()
+            if agent_can_edit_project(agent, project)
+        ]
 
-            now = now_utc()
-            active_lease_agent_ids = set(
-                row[0]
-                for row in db.session.query(AgentTaskLease.agent_id)
-                .filter(
-                    AgentTaskLease.task_id.in_(project_task_ids or [0]),
-                    AgentTaskLease.active.is_(True),
-                    AgentTaskLease.expires_at > now,
-                )
-                .all()
+        # 本项目任务上的运行（近 _RUN_WINDOW_DAYS，聚合在 Python 侧完成，
+        # 量级为单项目任务运行数，设上限兜底）
+        since = datetime.utcnow() - timedelta(days=_RUN_WINDOW_DAYS)
+        runs = (
+            AgentRun.query.filter(
+                AgentRun.task_id.in_(project_task_ids or [0]),
+                AgentRun.created_at >= since,
             )
+            .order_by(AgentRun.created_at.desc())
+            .limit(_RUN_SCAN_CAP)
+            .all()
+        )
 
-            stats_by_agent: dict = {}
-            last_run_by_agent: dict = {}
-            active_runs_by_agent: dict = {}
-            for run in runs:
-                bucket = stats_by_agent.setdefault(
-                    run.agent_id, {"total": 0, "succeeded": 0, "failed": 0}
-                )
-                bucket["total"] += 1
-                state = _run_state_label(run)
-                if state == "succeeded":
-                    bucket["succeeded"] += 1
-                elif state in _RUN_FAILED_STATES:
-                    bucket["failed"] += 1
-                if run.id not in last_run_by_agent:
-                    last_run_by_agent[run.agent_id] = run
-                if _run_is_active(run):
-                    active_runs_by_agent[run.agent_id] = (
-                        active_runs_by_agent.get(run.agent_id, 0) + 1
-                    )
-
-            for agent in visible_agents:
-                bucket = stats_by_agent.get(agent.id, {"total": 0, "succeeded": 0, "failed": 0})
-                last_run = last_run_by_agent.get(agent.id)
-                role_template = agent.role_template
-                agents_payload.append(
-                    {
-                        "id": agent.id,
-                        "name": agent.name,
-                        "display_name": agent.display_name,
-                        "status": agent.status.value if agent.status else None,
-                        "avatar_url": agent.avatar_url,
-                        "execution_mode": agent.execution_mode,
-                        "sandbox_profile": agent.sandbox_profile,
-                        "explicitly_allowed": bool(agent.allowed_project_ids),
-                        "has_active_lease": agent.id in active_lease_agent_ids,
-                        "role": (
-                            {
-                                "id": role_template.id,
-                                "name": role_template.name,
-                                "display_name": role_template.display_name,
-                                "category": role_template.category,
-                            }
-                            if role_template
-                            else None
-                        ),
-                        "runs_total": bucket["total"],
-                        "runs_succeeded": bucket["succeeded"],
-                        "runs_failed": bucket["failed"],
-                        "active_runs": active_runs_by_agent.get(agent.id, 0),
-                        "last_run_state": _run_state_label(last_run) if last_run else None,
-                        "last_run_at": (
-                            (last_run.started_at or last_run.created_at).isoformat()
-                            if last_run and (last_run.started_at or last_run.created_at)
-                            else None
-                        ),
-                    }
-                )
-            # 显式授权的排前面，其次按运行数
-            agents_payload.sort(
-                key=lambda a: (not a["explicitly_allowed"], -a["runs_total"], a["id"])
+        now = now_utc()
+        active_lease_agent_ids = set(
+            row[0]
+            for row in db.session.query(AgentTaskLease.agent_id)
+            .filter(
+                AgentTaskLease.task_id.in_(project_task_ids or [0]),
+                AgentTaskLease.active.is_(True),
+                AgentTaskLease.expires_at > now,
             )
+            .all()
+        )
+
+        stats_by_agent: dict = {}
+        last_run_by_agent: dict = {}
+        active_runs_by_agent: dict = {}
+        for run in runs:
+            bucket = stats_by_agent.setdefault(
+                run.agent_id, {"total": 0, "succeeded": 0, "failed": 0}
+            )
+            bucket["total"] += 1
+            state = _run_state_label(run)
+            if state == "succeeded":
+                bucket["succeeded"] += 1
+            elif state in _RUN_FAILED_STATES:
+                bucket["failed"] += 1
+            if run.id not in last_run_by_agent:
+                last_run_by_agent[run.agent_id] = run
+            if _run_is_active(run):
+                active_runs_by_agent[run.agent_id] = (
+                    active_runs_by_agent.get(run.agent_id, 0) + 1
+                )
+
+        for agent in visible_agents:
+            bucket = stats_by_agent.get(agent.id, {"total": 0, "succeeded": 0, "failed": 0})
+            last_run = last_run_by_agent.get(agent.id)
+            role_template = agent.role_template
+            agents_payload.append(
+                {
+                    "id": agent.id,
+                    "name": agent.name,
+                    "display_name": agent.display_name,
+                    "status": agent.status.value if agent.status else None,
+                    "avatar_url": agent.avatar_url,
+                    "execution_mode": agent.execution_mode,
+                    "sandbox_profile": agent.sandbox_profile,
+                    "explicitly_allowed": bool(agent.allowed_project_ids),
+                    "access_source": agent_project_access(agent, project),
+                    "has_active_lease": agent.id in active_lease_agent_ids,
+                    "role": (
+                        {
+                            "id": role_template.id,
+                            "name": role_template.name,
+                            "display_name": role_template.display_name,
+                            "category": role_template.category,
+                        }
+                        if role_template
+                        else None
+                    ),
+                    "runs_total": bucket["total"],
+                    "runs_succeeded": bucket["succeeded"],
+                    "runs_failed": bucket["failed"],
+                    "active_runs": active_runs_by_agent.get(agent.id, 0),
+                    "last_run_state": _run_state_label(last_run) if last_run else None,
+                    "last_run_at": (
+                        (last_run.started_at or last_run.created_at).isoformat()
+                        if last_run and (last_run.started_at or last_run.created_at)
+                        else None
+                    ),
+                }
+            )
+        # 显式授权的排前面，其次按运行数
+        agents_payload.sort(
+            key=lambda a: (not a["explicitly_allowed"], -a["runs_total"], a["id"])
+        )
 
         # ── 运行汇总 ──
         active_runs = sum(a["active_runs"] for a in agents_payload)

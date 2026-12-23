@@ -4,7 +4,12 @@ from flask import request
 
 from models import db, Task, TaskStatus
 from api.base import ApiResponse
-from core.auth import unified_auth_required
+from core.auth import unified_auth_required, get_current_user
+from services.project_access import (
+    user_can_edit_project,
+    user_can_view_project,
+    validate_project_participants,
+)
 from services.task_graph import find_dependency_cycle
 from api.user_websocket import notify_task_graph_changed
 
@@ -23,6 +28,31 @@ def _coerce_status(new_status):
             return TaskStatus[str(new_status).strip().upper()]
         except KeyError:
             return None
+
+
+def _load_tasks_for_action(task_ids, action):
+    """加载存在的目标任务并统一校验项目角色；不存在 ID 保持忽略。"""
+    current_user = get_current_user()
+    tasks = db.session.query(Task).filter(Task.id.in_(task_ids)).all()
+    check = user_can_edit_project if action == "edit" else user_can_view_project
+    for task in tasks:
+        if not check(current_user, task.project):
+            return None, ApiResponse.error(
+                "Permission denied", 403,
+                error_details={"code": "PERMISSION_DENIED"},
+            ).to_response()
+    return tasks, None
+
+
+def _validate_batch_assignees(tasks, assignees):
+    for task in tasks:
+        error = validate_project_participants(task.project, assignees)
+        if error:
+            return ApiResponse.error(
+                error, 400,
+                error_details={"code": "INVALID_PARTICIPANT"},
+            ).to_response()
+    return None
 
 
 def _notify_graph_by_project(tasks, reason):
@@ -50,7 +80,9 @@ def batch_update_status():
     if status_enum is None:
         return ApiResponse.error(f'Invalid status: {new_status}').to_response()
 
-    tasks = db.session.query(Task).filter(Task.id.in_(task_ids)).all()
+    tasks, error = _load_tasks_for_action(task_ids, "edit")
+    if error:
+        return error
     for task in tasks:
         task.status = status_enum
     db.session.commit()
@@ -88,7 +120,9 @@ def batch_update_priority():
     if len(task_ids) > MAX_BATCH_SIZE:
         return ApiResponse.error(f'Max {MAX_BATCH_SIZE} tasks per batch').to_response()
 
-    tasks = db.session.query(Task).filter(Task.id.in_(task_ids)).all()
+    tasks, error = _load_tasks_for_action(task_ids, "edit")
+    if error:
+        return error
     for task in tasks:
         task.priority = new_priority
     db.session.commit()
@@ -107,7 +141,12 @@ def batch_delete():
     if len(task_ids) > MAX_BATCH_SIZE:
         return ApiResponse.error(f'Max {MAX_BATCH_SIZE} tasks per batch').to_response()
 
-    deleted = db.session.query(Task).filter(Task.id.in_(task_ids)).delete(synchronize_session=False)
+    tasks, error = _load_tasks_for_action(task_ids, "edit")
+    if error:
+        return error
+    deleted = db.session.query(Task).filter(
+        Task.id.in_([task.id for task in tasks])
+    ).delete(synchronize_session=False)
     db.session.commit()
 
     return ApiResponse.success(data={'deleted': deleted}).to_response()
@@ -125,7 +164,12 @@ def batch_assign():
     if len(task_ids) > MAX_BATCH_SIZE:
         return ApiResponse.error(f'Max {MAX_BATCH_SIZE} tasks per batch').to_response()
 
-    tasks = db.session.query(Task).filter(Task.id.in_(task_ids)).all()
+    tasks, error = _load_tasks_for_action(task_ids, "edit")
+    if error:
+        return error
+    assignee_error = _validate_batch_assignees(tasks, assignees)
+    if assignee_error:
+        return assignee_error
     for task in tasks:
         task.assignees = assignees
     db.session.commit()
@@ -139,6 +183,11 @@ def get_dependencies(task_id):
     task = db.session.query(Task).get(task_id)
     if not task:
         return ApiResponse.error('Task not found', 404).to_response()
+    if not user_can_view_project(get_current_user(), task.project):
+        return ApiResponse.error(
+            'Permission denied', 403,
+            error_details={'code': 'PERMISSION_DENIED'},
+        ).to_response()
     return ApiResponse.success(data={
         'blocking': task.blocking_task_ids or [],
         'blocked_by': task.blocked_by_task_ids or [],
@@ -155,6 +204,11 @@ def update_dependencies(task_id):
     task = db.session.query(Task).get(task_id)
     if not task:
         return ApiResponse.error('Task not found', 404).to_response()
+    if not user_can_edit_project(get_current_user(), task.project):
+        return ApiResponse.error(
+            'Permission denied', 403,
+            error_details={'code': 'PERMISSION_DENIED'},
+        ).to_response()
 
     # 防环：依赖门语义下环 = 互相等待、永久无法派发，写侧直接拒绝。
     # 自依赖与传递成环同拦；失效引用（已删任务）由派发门容忍，不在此校验。

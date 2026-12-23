@@ -9,6 +9,7 @@ from werkzeug.utils import secure_filename
 from models import Task, Attachment
 from ..base import ApiResponse
 from core.auth import unified_auth_required, get_current_user
+from services.project_access import user_can_edit_project, user_can_view_project
 
 from . import tasks_bp
 from .constants import ALLOWED_ATTACHMENT_EXTENSIONS, MAX_ATTACHMENT_SIZE_BYTES
@@ -25,8 +26,8 @@ def get_task_attachments(task_id):
         if not task:
             return ApiResponse.error("Task not found", 404, error_details={"code": "TASK_NOT_FOUND"}).to_response()
 
-        # 权限检查 - 只能访问自己项目中的任务附件
-        if not current_user.can_access_project(task.project):
+        # 权限检查 - 项目成员可读
+        if not user_can_view_project(current_user, task.project):
             return ApiResponse.error("Access denied", 403, error_details={"code": "PERMISSION_DENIED"}).to_response()
 
         result = [item.to_dict() for item in Attachment.get_task_attachments(task_id)]
@@ -52,8 +53,8 @@ def delete_task_attachment(task_id, attachment_id):
         if not task:
             return ApiResponse.error("Task not found", 404, error_details={"code": "TASK_NOT_FOUND"}).to_response()
 
-        # 权限检查 - 只能删除自己项目中的任务附件
-        if not current_user.can_access_project(task.project):
+        # 权限检查 - 删除附件需要项目编辑权限
+        if not user_can_edit_project(current_user, task.project):
             return ApiResponse.error("Access denied", 403, error_details={"code": "PERMISSION_DENIED"}).to_response()
 
         attachment = Attachment.query.filter_by(id=attachment_id, task_id=task_id).first()
@@ -81,7 +82,7 @@ def upload_task_attachment(task_id):
         if not task:
             return ApiResponse.not_found("Task not found").to_response()
 
-        if not current_user.can_access_project(task.project):
+        if not user_can_edit_project(current_user, task.project):
             return ApiResponse.forbidden("Access denied").to_response()
 
         uploaded_file = request.files.get('file')
@@ -142,7 +143,7 @@ def download_task_attachment(task_id, attachment_id):
         if not task:
             return ApiResponse.not_found("Task not found").to_response()
 
-        if not current_user.can_access_project(task.project):
+        if not user_can_view_project(current_user, task.project):
             return ApiResponse.forbidden("Access denied").to_response()
 
         attachment = Attachment.query.filter_by(id=attachment_id, task_id=task_id).first()

@@ -2,9 +2,10 @@
 
 from flask import g, request
 
-from models import db, TaskLog, TaskLogActorType
+from models import db, Task, TaskLog, TaskLogActorType
 from api.base import ApiResponse
 from api.agent_common import agent_session_required
+from services.project_access import agent_can_edit_project
 
 from . import tasks_bp
 
@@ -14,6 +15,12 @@ from . import tasks_bp
 def agent_help_request(task_id):
     """Agent requests human help on a task. Creates a chat message and pushes notification."""
     agent = g.current_agent
+    task = db.session.get(Task, task_id)
+    if not task:
+        return ApiResponse.error('Task not found', 404).to_response()
+    if not agent_can_edit_project(agent, task.project):
+        return ApiResponse.forbidden('Access denied').to_response()
+
     data = request.get_json()
     if not data or not data.get('content'):
         return ApiResponse.error('content is required (describe what help you need)').to_response()
@@ -36,8 +43,6 @@ def agent_help_request(task_id):
 
     # Push help request notification to users
     from api.user_websocket import push_to_task_room, push_to_user
-    from models import Task
-    task = db.session.get(Task, task_id)
 
     push_to_task_room(task_id, 'help_request', {
         'task_id': task_id,

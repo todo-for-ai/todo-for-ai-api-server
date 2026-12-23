@@ -21,6 +21,7 @@ from ._shared import (
 )
 
 from models import Organization
+from services.project_access import agent_can_edit_project, user_can_edit_project, user_can_view_project
 
 
 # ---------------------------------------------------------------------------
@@ -28,12 +29,17 @@ from models import Organization
 # ---------------------------------------------------------------------------
 
 
-def _task_owned_by_user(task_id, current_user):
-    """Return the Task if it belongs to the user, else None."""
-    return Task.query.join(Project).filter(
-        Task.id == task_id,
-        Project.owner_id == current_user.id,
-    ).first()
+def _task_owned_by_user(task_id, current_user, require_edit=False):
+    """Return the Task if the user has project access (edit for writes), else None."""
+    task = db.session.get(Task, task_id)
+    if not task:
+        return None
+    allowed = (
+        user_can_edit_project(current_user, task.project)
+        if require_edit
+        else user_can_view_project(current_user, task.project)
+    )
+    return task if allowed else None
 
 
 @agents_bp.route("/tasks/<int:task_id>/shared-context", methods=["GET"])
@@ -76,7 +82,7 @@ def upsert_shared_context(task_id):
     """
     try:
         current_user = get_current_user()
-        task = _task_owned_by_user(task_id, current_user)
+        task = _task_owned_by_user(task_id, current_user, require_edit=True)
         if not task:
             return ApiResponse.error("Task not found or access denied", 404).to_response()
 
@@ -97,19 +103,10 @@ def upsert_shared_context(task_id):
         # 之前只认 owner_id，协作侧创建的 Agent 永远 404。
         agent_id = data.get("agent_id")
         if agent_id:
-            agent = Agent.query.filter_by(id=agent_id).first()
-            attributed = agent is not None and (
-                agent.owner_id == current_user.id
-                or agent.creator_user_id == current_user.id
-                or (
-                    agent.workspace_id is not None
-                    and current_user.can_access_organization(
-                        Organization.query.get(agent.workspace_id)
-                    )
-                )
-            )
+            agent = db.session.get(Agent, agent_id)
+            attributed = agent is not None and agent_can_edit_project(agent, task.project)
             if not attributed:
-                return ApiResponse.error("Agent not found or not owned by you", 404).to_response()
+                return ApiResponse.error("Agent not found or not authorized for project", 404).to_response()
 
         # Upsert: find existing entry with same task_id + key
         existing = SharedContext.query.filter_by(task_id=task_id, key=key).first()
@@ -141,7 +138,7 @@ def delete_shared_context(task_id, entry_id):
     """Delete a shared context entry."""
     try:
         current_user = get_current_user()
-        task = _task_owned_by_user(task_id, current_user)
+        task = _task_owned_by_user(task_id, current_user, require_edit=True)
         if not task:
             return ApiResponse.error("Task not found or access denied", 404).to_response()
 

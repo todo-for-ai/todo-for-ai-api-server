@@ -1,0 +1,257 @@
+"""Unified project collaboration access helpers.
+
+多用户 + 多 Agent 混合开发同一项目时的权限判断单一入口：
+
+- 人类用户：项目 owner 或 ACTIVE 状态的 ``ProjectMember``，按角色分层
+  （view: viewer+；edit: member+；manage: maintainer+；admin: owner）。
+- Agent：状态必须 ACTIVE；若配置了 ``allowed_project_ids`` 必须包含该项目；
+  项目挂组织时要求 Agent 属于同一工作区（未绑定工作区的历史 Agent 回退到
+  其 owner/creator 的项目成员身份）；未挂组织的个人项目要求 Agent 的
+  owner/creator 是项目 owner 或 ACTIVE 成员。
+
+所有任务/协作端点统一复用此模块，避免各路由各自写 ``Project.owner_id ==``
+导致共享项目成员（或成员名下的 Agent）被拦在门外，或只读成员能改数据。
+"""
+
+from typing import Iterable, Optional
+
+from models import (
+    Agent,
+    AgentStatus,
+    Project,
+    ProjectMember,
+    ProjectMemberRole,
+    ProjectMemberStatus,
+    User,
+    db,
+)
+
+PROJECT_VIEW_ROLES = {
+    ProjectMemberRole.OWNER,
+    ProjectMemberRole.ADMIN,
+    ProjectMemberRole.MAINTAINER,
+    ProjectMemberRole.MEMBER,
+    ProjectMemberRole.VIEWER,
+}
+PROJECT_EDIT_ROLES = {
+    ProjectMemberRole.OWNER,
+    ProjectMemberRole.ADMIN,
+    ProjectMemberRole.MAINTAINER,
+    ProjectMemberRole.MEMBER,
+}
+PROJECT_MANAGE_ROLES = {
+    ProjectMemberRole.OWNER,
+    ProjectMemberRole.ADMIN,
+    ProjectMemberRole.MAINTAINER,
+}
+
+
+def _coerce_project(project) -> Optional[Project]:
+    if project is None:
+        return None
+    if isinstance(project, Project):
+        return project
+    try:
+        return db.session.get(Project, int(project))
+    except (TypeError, ValueError):
+        return None
+
+
+def _role_enum(role):
+    if role is None:
+        return None
+    if isinstance(role, ProjectMemberRole):
+        return role
+    try:
+        return ProjectMemberRole(str(role))
+    except ValueError:
+        return None
+
+
+def get_user_project_role(user, project) -> Optional[ProjectMemberRole]:
+    """返回用户在该项目的有效角色枚举；非有效成员返回 None。"""
+    if user is None:
+        return None
+    project = _coerce_project(project)
+    if project is None:
+        return None
+    if project.owner_id == user.id:
+        return ProjectMemberRole.OWNER
+    member = ProjectMember.query.filter_by(
+        project_id=project.id,
+        user_id=user.id,
+        status=ProjectMemberStatus.ACTIVE,
+    ).first()
+    return member.role if member and member.role else None
+
+
+def get_user_id_project_role(user_id, project) -> Optional[ProjectMemberRole]:
+    if user_id is None:
+        return None
+    return get_user_project_role(db.session.get(User, int(user_id)), project)
+
+
+def user_can_view_project(user, project) -> bool:
+    return get_user_project_role(user, project) in PROJECT_VIEW_ROLES
+
+
+def user_can_edit_project(user, project) -> bool:
+    return get_user_project_role(user, project) in PROJECT_EDIT_ROLES
+
+
+def user_can_manage_project(user, project) -> bool:
+    return get_user_project_role(user, project) in PROJECT_MANAGE_ROLES
+
+
+def user_can_admin_project(user, project) -> bool:
+    return get_user_project_role(user, project) == ProjectMemberRole.OWNER
+
+
+def user_id_can_view_project(user_id, project) -> bool:
+    return get_user_id_project_role(user_id, project) in PROJECT_VIEW_ROLES
+
+
+def _agent_allowed_project_ids(agent) -> set:
+    raw = getattr(agent, "allowed_project_ids", None) or []
+    if not isinstance(raw, (list, tuple, set)):
+        raw = [raw]
+    result = set()
+    for value in raw:
+        try:
+            result.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def _agent_status_value(agent) -> str:
+    status = getattr(agent, "status", None)
+    if hasattr(status, "value"):
+        return str(status.value).lower()
+    return str(status or "").lower()
+
+
+def agent_project_access(agent, project) -> Optional[str]:
+    """返回 Agent 访问项目的授权来源（``workspace`` / ``owner``），无权返回 None。"""
+    if agent is None:
+        return None
+    if _agent_status_value(agent) != AgentStatus.ACTIVE.value:
+        return None
+    project = _coerce_project(project)
+    if project is None:
+        return None
+
+    allowed = _agent_allowed_project_ids(agent)
+    if allowed and int(project.id) not in allowed:
+        return None
+
+    workspace_id = getattr(agent, "workspace_id", None)
+    if project.organization_id is not None and workspace_id is not None:
+        try:
+            if int(workspace_id) == int(project.organization_id):
+                return "workspace"
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    # 个人项目，或未绑定 workspace 的历史 Agent：要求其 owner/creator 是项目成员
+    owner_id = getattr(agent, "owner_id", None) or getattr(agent, "creator_user_id", None)
+    if owner_id is not None and user_id_can_view_project(owner_id, project):
+        return "owner"
+    return None
+
+
+def agent_can_access_project(agent, project) -> bool:
+    return agent_project_access(agent, project) is not None
+
+
+def agent_can_edit_project(agent, project) -> bool:
+    """Agent 是否可对项目产生写操作。
+
+    工作区授权 Agent 可编辑工作区内获授权项目；归属用户个人项目的 Agent
+    受其 owner/creator 的项目角色约束（Viewer 名下 Agent 只读）。
+    """
+    source = agent_project_access(agent, project)
+    if source is None:
+        return False
+    if source == "workspace":
+        return True
+    owner_id = getattr(agent, "owner_id", None) or getattr(agent, "creator_user_id", None)
+    if owner_id is None:
+        return False
+    project = _coerce_project(project)
+    return get_user_id_project_role(owner_id, project) in PROJECT_EDIT_ROLES
+
+
+def agent_project_role(agent, project) -> Optional[ProjectMemberRole]:
+    """Agent 获得项目访问权时，按其 owner/creator 的项目角色映射（工作区 Agent 为 MEMBER）。"""
+    source = agent_project_access(agent, project)
+    if source is None:
+        return None
+    if source == "workspace":
+        return ProjectMemberRole.MEMBER
+    owner_id = getattr(agent, "owner_id", None) or getattr(agent, "creator_user_id", None)
+    return get_user_id_project_role(owner_id, project) or ProjectMemberRole.MEMBER
+
+
+def validate_project_participants(project, participants: Iterable) -> Optional[str]:
+    """校验任务 assignees/mentions 中的参与人均为项目成员或获授权的 Agent。
+
+    通过返回 None；否则返回可直接给调用方作为 400 错误信息的字符串。
+    """
+    project = _coerce_project(project)
+    if project is None:
+        return "Project not found"
+    for item in participants or []:
+        if not isinstance(item, dict):
+            return "Participant must be an object with type and id"
+        ptype = str(item.get("type") or "").strip().lower()
+        try:
+            pid = int(item.get("id"))
+        except (TypeError, ValueError):
+            return "Participant id must be an integer"
+
+        if ptype in ("human", "user"):
+            user = db.session.get(User, pid)
+            if not user or not user_can_view_project(user, project):
+                return (
+                    f"Human participant #{pid} is not an active member of project "
+                    f"#{project.id}"
+                )
+        elif ptype == "agent":
+            agent = db.session.get(Agent, pid)
+            if not agent or not agent_can_edit_project(agent, project):
+                return (
+                    f"Agent participant #{pid} is not active or not authorized for "
+                    f"project #{project.id}"
+                )
+        else:
+            return f"Unsupported participant type: {ptype or 'unknown'}"
+    return None
+
+
+def accessible_user_project_ids(user) -> set:
+    if user is None:
+        return set()
+    owned = db.session.query(Project.id).filter(Project.owner_id == user.id).all()
+    member_rows = db.session.query(ProjectMember.project_id).filter(
+        ProjectMember.user_id == user.id,
+        ProjectMember.status == ProjectMemberStatus.ACTIVE,
+    ).all()
+    return {int(row[0]) for row in owned} | {int(row[0]) for row in member_rows}
+
+
+def user_can_use_agent_in_shared_project(user, agent) -> bool:
+    """用户是否可在共享项目中操作/指派该 Agent（本人 Agent 或项目成员可达的 Agent）。"""
+    if user is None or agent is None:
+        return False
+    if agent.owner_id == user.id or agent.creator_user_id == user.id:
+        return True
+    allowed = _agent_allowed_project_ids(agent)
+    project_ids = accessible_user_project_ids(user)
+    if allowed:
+        project_ids = project_ids & allowed
+    if not project_ids:
+        return False
+    projects = Project.query.filter(Project.id.in_(list(project_ids))).all()
+    return any(agent_can_access_project(agent, project) for project in projects)

@@ -24,8 +24,8 @@ from ._shared import (
     TaskEvent,
     TaskStatus,
     validate_json_request,
-    get_owned_agent_or_response,
-    get_owned_task_or_response,
+    get_project_agent_or_response,
+    get_project_task_or_response,
     record_task_event,
     expire_stale_assignments_for_task,
     find_active_assignment,
@@ -49,7 +49,7 @@ def handoff_task(task_id):
     """
     try:
         current_user = get_current_user()
-        task, response = get_owned_task_or_response(task_id, current_user)
+        task, response = get_project_task_or_response(task_id, current_user, require_edit=True)
         if response:
             return response
 
@@ -60,7 +60,9 @@ def handoff_task(task_id):
         if isinstance(data, tuple):
             return data
 
-        target_agent, response = get_owned_agent_or_response(data["to_agent_id"], current_user)
+        target_agent, response = get_project_agent_or_response(
+            data["to_agent_id"], current_user, task.project, require_edit=True
+        )
         if response:
             return response
 
@@ -178,7 +180,7 @@ def create_subtask(task_id):
     """
     try:
         current_user = get_current_user()
-        parent, response = get_owned_task_or_response(task_id, current_user)
+        parent, response = get_project_task_or_response(task_id, current_user, require_edit=True)
         if response:
             return response
 
@@ -195,13 +197,15 @@ def create_subtask(task_id):
 
         actor_agent = None
         if data.get("agent_id"):
-            actor_agent, response = get_owned_agent_or_response(data["agent_id"], current_user)
+            actor_agent, response = get_project_agent_or_response(
+                data["agent_id"], current_user, parent.project, require_edit=True
+            )
             if response:
                 return response
 
         subtask = Task(
             project_id=parent.project_id,
-            owner_id=current_user.id,
+            owner_id=parent.project.owner_id if parent.project else current_user.id,
             title=title,
             content=data.get("content"),
             priority=parse_enum(TaskPriority, data.get("priority", TaskPriority.MEDIUM.value), "priority"),

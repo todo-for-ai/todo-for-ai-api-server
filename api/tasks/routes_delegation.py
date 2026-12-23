@@ -5,6 +5,7 @@ from flask import request
 from models import db, Task, TaskStatus, Agent, AgentStatus
 from api.base import ApiResponse
 from core.auth import unified_auth_required, get_current_user
+from services.project_access import agent_can_edit_project, user_can_edit_project
 
 from . import tasks_bp
 
@@ -22,12 +23,22 @@ def delegate_task(task_id):
     if not task:
         return ApiResponse.error('Task not found', 404).to_response()
 
+    user = get_current_user()
+    if not user_can_edit_project(user, task.project):
+        return ApiResponse.error(
+            'Permission denied', 403, error_details={'code': 'PERMISSION_DENIED'}
+        ).to_response()
+
     agent = db.session.get(Agent, agent_id)
     if not agent or agent.status != AgentStatus.ACTIVE:
         return ApiResponse.error('Agent not found or not active', 404).to_response()
+    if not agent_can_edit_project(agent, task.project):
+        return ApiResponse.error(
+            'Agent is not authorized to work on this project', 403,
+            error_details={'code': 'AGENT_PROJECT_ACCESS_DENIED'},
+        ).to_response()
 
     # Update task assignment
-    user = get_current_user()
     assignees = task.assignees or []
     agent_ref = {'type': 'agent', 'id': agent.id, 'name': agent.display_name or agent.name}
     if agent_ref not in assignees:
@@ -85,6 +96,10 @@ def reclaim_task(task_id):
         return ApiResponse.error('Task not found', 404).to_response()
 
     user = get_current_user()
+    if not user_can_edit_project(user, task.project):
+        return ApiResponse.error(
+            'Permission denied', 403, error_details={'code': 'PERMISSION_DENIED'}
+        ).to_response()
 
     # Remove agent-type assignees
     assignees = task.assignees or []
@@ -118,6 +133,20 @@ def reclaim_task(task_id):
 @unified_auth_required
 def list_delegatable_agents(workspace_id):
     """List active agents in a workspace available for delegation."""
+    from models import Organization, OrganizationMember, OrganizationMemberStatus
+    user = get_current_user()
+    org = db.session.get(Organization, workspace_id)
+    allowed = bool(org and org.owner_id == user.id)
+    if not allowed and org:
+        allowed = db.session.query(OrganizationMember.id).filter(
+            OrganizationMember.organization_id == workspace_id,
+            OrganizationMember.user_id == user.id,
+            OrganizationMember.status == OrganizationMemberStatus.ACTIVE,
+        ).first() is not None
+    if not allowed:
+        return ApiResponse.error(
+            'Permission denied', 403, error_details={'code': 'PERMISSION_DENIED'}
+        ).to_response()
     agents = (
         Agent.query
         .filter(Agent.workspace_id == workspace_id, Agent.status == AgentStatus.ACTIVE)

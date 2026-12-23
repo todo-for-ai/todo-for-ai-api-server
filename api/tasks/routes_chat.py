@@ -2,9 +2,10 @@
 
 from flask import request
 
-from models import db, TaskLog, TaskLogActorType
+from models import db, Task, TaskLog, TaskLogActorType
 from api.base import ApiResponse, paginate_query
 from core.auth import unified_auth_required, get_current_user
+from services.project_access import user_can_edit_project, user_can_view_project
 
 from . import tasks_bp
 
@@ -13,6 +14,15 @@ from . import tasks_bp
 @unified_auth_required
 def get_task_chat(task_id):
     """Get threaded chat messages for a task."""
+    task = db.session.get(Task, task_id)
+    if not task:
+        return ApiResponse.error('Task not found', 404).to_response()
+    if not user_can_view_project(get_current_user(), task.project):
+        return ApiResponse.error(
+            'Permission denied', 403,
+            error_details={'code': 'PERMISSION_DENIED'},
+        ).to_response()
+
     page = request.args.get('page', 1, type=int)
     per_page = request.args.get('per_page', 20, type=int)
 
@@ -44,6 +54,15 @@ def get_task_chat(task_id):
 @unified_auth_required
 def send_task_chat(task_id):
     """Send a chat message (or reply) on a task."""
+    task = db.session.get(Task, task_id)
+    if not task:
+        return ApiResponse.error('Task not found', 404).to_response()
+    if not user_can_edit_project(get_current_user(), task.project):
+        return ApiResponse.error(
+            'Permission denied', 403,
+            error_details={'code': 'PERMISSION_DENIED'},
+        ).to_response()
+
     data = request.get_json()
     if not data or not data.get('content'):
         return ApiResponse.error('content is required').to_response()

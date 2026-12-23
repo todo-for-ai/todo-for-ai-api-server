@@ -10,6 +10,12 @@ from flask import request
 from sqlalchemy import and_, or_
 
 from services.agent_working_schedule import evaluate_working_window, is_in_working_window
+from services.project_access import (
+    accessible_user_project_ids,
+    agent_can_edit_project,
+    user_can_edit_project,
+    user_can_view_project,
+)
 
 from ._shared import (
     ACTIVE_ASSIGNMENT_STATES,
@@ -37,8 +43,9 @@ from ._shared import (
     find_claimable_task,
     flush_sse_notifications,
     get_current_user,
-    get_owned_agent_or_response,
-    get_owned_task_or_response,
+    get_project_agent_or_response,
+    get_project_task_or_response,
+    get_user_agent_or_response,
     get_request_args,
     parse_enum,
     paginate_serialized,
@@ -67,10 +74,13 @@ def list_review_queue():
         if stale_agents or expired_assignments:
             db.session.commit()
 
-        query = TaskAssignment.query.join(Task, TaskAssignment.task_id == Task.id).join(
-            Project,
-            Task.project_id == Project.id,
-        ).filter(Project.owner_id == current_user.id)
+        visible_project_ids = [
+            int(pid) for pid in accessible_user_project_ids(current_user)
+            if user_can_edit_project(current_user, pid)
+        ]
+        query = TaskAssignment.query.join(Task, TaskAssignment.task_id == Task.id).filter(
+            Task.project_id.in_(visible_project_ids)
+        )
 
         action = request.args.get("action", "all")
         if action == "human_feedback":
@@ -111,12 +121,19 @@ def list_recommended_tasks(agent_id):
       project_id — filter by project
     """
     user = get_current_user()
-    agent, response = get_owned_agent_or_response(agent_id, user)
+    agent, response = get_user_agent_or_response(agent_id, user)
     if response:
         return response
 
     limit = min(request.args.get("limit", 10, type=int), 50)
     project_id = request.args.get("project_id", type=int)
+
+    allowed_project_ids = [
+        int(pid) for pid in accessible_user_project_ids(user)
+        if user_can_edit_project(user, pid) and agent_can_edit_project(agent, pid)
+    ]
+    if project_id and int(project_id) not in allowed_project_ids:
+        return ApiResponse.success([], "Found 0 recommended tasks").to_response()
 
     # Find unassigned TODO tasks
     assigned_task_ids = {a.task_id for a in TaskAssignment.query.filter(
@@ -127,6 +144,7 @@ def list_recommended_tasks(agent_id):
         Task.status == TaskStatus.TODO,
         Task.is_ai_task == True,  # noqa: E712
         ~Task.id.in_(assigned_task_ids),
+        Task.project_id.in_(allowed_project_ids),
     )
     if project_id:
         query = query.filter_by(project_id=project_id)
@@ -156,7 +174,7 @@ def list_agent_assignments(agent_id):
     """List assignments for an Agent."""
     try:
         current_user = get_current_user()
-        agent, response = get_owned_agent_or_response(agent_id, current_user)
+        agent, response = get_user_agent_or_response(agent_id, current_user)
         if response:
             return response
 
@@ -166,7 +184,14 @@ def list_agent_assignments(agent_id):
             db.session.commit()
 
         args = get_request_args()
-        query = TaskAssignment.query.filter_by(agent_id=agent.id)
+        visible_project_ids = [
+            int(pid) for pid in accessible_user_project_ids(current_user)
+            if user_can_view_project(current_user, pid)
+        ]
+        query = TaskAssignment.query.join(Task, TaskAssignment.task_id == Task.id).filter(
+            TaskAssignment.agent_id == agent.id,
+            Task.project_id.in_(visible_project_ids),
+        )
 
         state = request.args.get("state")
         if state:
@@ -196,7 +221,7 @@ def claim_task(agent_id):
     """Claim a task for execution."""
     try:
         current_user = get_current_user()
-        agent, response = get_owned_agent_or_response(agent_id, current_user)
+        agent, response = get_user_agent_or_response(agent_id, current_user)
         if response:
             return response
 
@@ -221,9 +246,16 @@ def claim_task(agent_id):
         capability_match = None
         is_manual_dispatch = bool(data.get("task_id") and data.get("dispatch_source") == "human")
         if data.get("task_id"):
-            task, response = get_owned_task_or_response(data["task_id"], current_user)
+            task, response = get_project_task_or_response(
+                data["task_id"], current_user, require_edit=True
+            )
             if response:
                 return response
+            if not agent_can_edit_project(agent, task.project):
+                return ApiResponse.forbidden(
+                    "Agent is not authorized to work on this project",
+                    error_details={"code": "AGENT_PROJECT_ACCESS_DENIED"},
+                ).to_response()
             expire_stale_assignments_for_task(task.id)
             active_assignment = find_active_assignment(task.id, for_update=True)
             if active_assignment:
@@ -331,7 +363,7 @@ def update_assignment(agent_id, assignment_id):
     """Update assignment progress/state."""
     try:
         current_user = get_current_user()
-        agent, response = get_owned_agent_or_response(agent_id, current_user)
+        agent, response = get_user_agent_or_response(agent_id, current_user)
         if response:
             return response
 
@@ -339,9 +371,13 @@ def update_assignment(agent_id, assignment_id):
         if not assignment:
             return ApiResponse.error("Assignment not found", 404).to_response()
 
-        task, response = get_owned_task_or_response(assignment.task_id, current_user)
+        task, response = get_project_task_or_response(
+            assignment.task_id, current_user, require_edit=True
+        )
         if response:
             return response
+        if not agent_can_edit_project(agent, task.project):
+            return ApiResponse.error("Agent not authorized for project", 404).to_response()
 
         expired_assignment = expire_assignment(assignment)
         if expired_assignment:
@@ -414,7 +450,7 @@ def list_task_assignments(task_id):
     """List Agent assignments for a task."""
     try:
         current_user = get_current_user()
-        task, response = get_owned_task_or_response(task_id, current_user)
+        task, response = get_project_task_or_response(task_id, current_user, require_edit=False)
         if response:
             return response
 
@@ -457,7 +493,7 @@ def update_task_assignment(task_id, assignment_id):
     """Update a task assignment as the current human user."""
     try:
         current_user = get_current_user()
-        task, response = get_owned_task_or_response(task_id, current_user)
+        task, response = get_project_task_or_response(task_id, current_user, require_edit=True)
         if response:
             return response
 
