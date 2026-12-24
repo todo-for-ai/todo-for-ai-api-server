@@ -612,7 +612,7 @@ _TASK_TOOLS: tuple = (
     ),
     LLMToolSpec(
         name='list_my_tasks',
-        description='列出你名下（或你参与的项目里）最近的任务与状态。',
+        description='列出你名下最近的任务与状态（按截止日期排，最近要交的在前）。',
         parameters={
             'type': 'object',
             'properties': {
@@ -620,6 +620,48 @@ _TASK_TOOLS: tuple = (
                            'description': '只看某个状态：todo/in_progress/review/done/blocked'},
                 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 20},
             },
+        },
+    ),
+    LLMToolSpec(
+        name='list_overdue_tasks',
+        description='列出你名下已过期（超过截止日期且未完成）的任务。'
+                    '用户问「有什么拖了/逾期了」时用它，而不是逐条目测。',
+        parameters={
+            'type': 'object',
+            'properties': {
+                'limit': {'type': 'integer', 'minimum': 1, 'maximum': 20,
+                          'description': '最多返回多少条，默认 10'},
+            },
+        },
+    ),
+    LLMToolSpec(
+        name='search_tasks',
+        description='按关键词在你名下任务里搜索（标题和正文都匹配）。'
+                    '问「上次那个关于 X 的任务」时先搜，别凭记忆猜 ID。',
+        parameters={
+            'type': 'object',
+            'properties': {
+                'keyword': {'type': 'string', 'description': '关键词（必填）'},
+                'status': {'type': 'string',
+                           'description': '只看某个状态：todo/in_progress/review/done/blocked'},
+                'limit': {'type': 'integer', 'minimum': 1, 'maximum': 20},
+            },
+            'required': ['keyword'],
+        },
+    ),
+    LLMToolSpec(
+        name='complete_task',
+        description='把你名下某条任务标记为已完成（status=done、完成度 100%、记录完成时间）。'
+                    '用户说「X 做完了」时用它；只改状态用 update_task 也行，'
+                    '但这个工具会一并补齐完成度与完成时间。',
+        parameters={
+            'type': 'object',
+            'properties': {
+                'task_id': {'type': 'integer', 'description': '任务 ID'},
+                'note': {'type': 'string',
+                         'description': '可选：完成说明，会追加到任务正文末尾'},
+            },
+            'required': ['task_id'],
         },
     ),
 )
@@ -641,6 +683,9 @@ class PlatformToolHost(ToolHost):
             extra_runners={
                 'create_task': self._create_task,
                 'list_my_tasks': self._list_my_tasks,
+                'list_overdue_tasks': self._list_overdue_tasks,
+                'search_tasks': self._search_tasks,
+                'complete_task': self._complete_task,
                 'current_time': self._current_time,
                 'update_task': self._update_task,
                 'get_task': self._get_task,
@@ -720,15 +765,91 @@ class PlatformToolHost(ToolHost):
                 query = query.filter(Task.status == _models.TaskStatus(status))
             except ValueError:
                 raise PersonalAgentError(f'未知状态：{status}')
-        rows = query.order_by(Task.id.desc()).limit(limit).all()
+        # 先按截止日期（有截止的在前，越近越前），再按 id 新到旧。此前只按
+        # id 排序，「今天要交的」会淹没在最近创建的一堆任务里。
+        rows = (query
+                .order_by(Task.due_date.is_(None), Task.due_date.asc(), Task.id.desc())
+                .limit(limit).all())
         if not rows:
             return '（没有符合条件的任务）'
         lines = []
         for t in rows:
             due = (f'，截止 {t.due_date.strftime("%Y-%m-%d")}'
                    if getattr(t, 'due_date', None) else '，无截止日期')
-            lines.append(f'- #{t.id} {t.title}（{_enum(t.status)}，{_enum(t.priority)}{due}）')
+            overdue = '，已逾期' if getattr(t, 'is_overdue', False) else ''
+            lines.append(f'- #{t.id} {t.title}（{_enum(t.status)}，'
+                         f'{_enum(t.priority)}{due}{overdue}）')
         return '\n'.join(lines)
+
+    def _list_overdue_tasks(self, arguments: Dict[str, Any]) -> str:
+        Task = _models.Task
+        limit = max(1, min(20, int(arguments.get('limit') or 10)))
+        rows = (Task.query
+                .filter(Task.owner_id == int(self.user.id))
+                .filter(Task.due_date.isnot(None))
+                .filter(Task.due_date < datetime.utcnow())
+                .filter(Task.status != _models.TaskStatus.DONE)
+                .filter(Task.status != _models.TaskStatus.CANCELLED)
+                .order_by(Task.due_date.asc())
+                .limit(limit).all())
+        if not rows:
+            return '（没有已逾期的任务，都还赶得上）'
+        lines = []
+        for t in rows:
+            days = (datetime.utcnow() - t.due_date).days
+            lines.append(f'- #{t.id} {t.title}（{_enum(t.status)}，'
+                         f'截止 {t.due_date.strftime("%Y-%m-%d")}，逾期 {max(0, days)} 天）')
+        return '\n'.join(lines)
+
+    def _search_tasks(self, arguments: Dict[str, Any]) -> str:
+        Task = _models.Task
+        keyword = (arguments.get('keyword') or '').strip()
+        if not keyword:
+            raise PersonalAgentError('keyword is required')
+        limit = max(1, min(20, int(arguments.get('limit') or 8)))
+        query = Task.query.filter(Task.owner_id == int(self.user.id))
+        status = (arguments.get('status') or '').strip()
+        if status:
+            try:
+                query = query.filter(Task.status == _models.TaskStatus(status))
+            except ValueError:
+                raise PersonalAgentError(f'未知状态：{status}')
+        query = query.filter(
+            db.or_(Task.title.contains(keyword), Task.content.contains(keyword)))
+        rows = query.order_by(Task.id.desc()).limit(limit).all()
+        if not rows:
+            return f'（没找到包含「{keyword}」的任务）'
+        lines = []
+        for t in rows:
+            due = (f'，截止 {t.due_date.strftime("%Y-%m-%d")}'
+                   if getattr(t, 'due_date', None) else '')
+            lines.append(f'- #{t.id} {t.title}（{_enum(t.status)}，'
+                         f'{_enum(t.priority)}{due}）')
+        return '\n'.join(lines)
+
+    def _complete_task(self, arguments: Dict[str, Any]) -> str:
+        Task = _models.Task
+        task_id = arguments.get('task_id')
+        if task_id is None:
+            raise PersonalAgentError('task_id is required')
+        task = db.session.get(Task, int(task_id))
+        if task is None or int(task.owner_id or 0) != int(self.user.id):
+            raise PersonalAgentError(f'任务 #{task_id} 不存在或不属于你',
+                                     ErrorCode.NOT_FOUND)
+        if task.status == _models.TaskStatus.DONE:
+            return f'任务 #{task.id}「{task.title}」之前就已经完成了。'
+        note = str(arguments.get('note') or '').strip()
+        if note:
+            body = (task.content or '').rstrip()
+            stamp = local_now().strftime('%Y-%m-%d %H:%M')
+            task.content = (body + f'\n\n【完成于 {stamp}】{note[:2000]}').strip()
+        # 统一走模型自己的 complete()：完成度、完成时间、状态一处改齐。
+        task.complete()
+        task.revision = (task.revision or 1) + 1
+        db.session.commit()
+        done_at = utc_to_local(task.completed_at or datetime.utcnow())
+        return (f'已完成任务 #{task.id}「{task.title}」'
+                f'（完成于 {done_at.strftime("%Y-%m-%d %H:%M")}）')
 
 
     # ── 提醒（REST 与 LLM 工具共用同一路径，见 reminders 小节） ──
