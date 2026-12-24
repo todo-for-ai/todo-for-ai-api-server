@@ -103,6 +103,7 @@ def get_my_personal_agent():
         data = identity.to_dict()
         data['created'] = created
         data.update(_svc().profile_extras(_caller()) or {})
+        data['push'] = _push_view(_caller())
         return ApiResponse.success(data, 'Personal Agent ready').to_response()
     except host.PersonalAgentError as e:
         return _error(e)
@@ -116,9 +117,51 @@ def update_my_personal_agent():
         own = _unknown(payload, set(_svc().update_profile_fields()))
         if own is not None:
             return own
-        data = _svc().update_profile(_caller(), payload).to_dict()
+        if 'settings' in payload:
+            from api.personal_agent_digest import normalize_push_settings
+            cleaned, err = normalize_push_settings(payload.get('settings'))
+            if err:
+                return ApiResponse.error(err, 400).to_response()
+            payload = dict(payload)
+            payload['settings'] = cleaned
+        identity = _svc().update_profile(_caller(), payload)
+        data = identity.to_dict()
         data.update(_svc().profile_extras(_caller()) or {})
+        data['push'] = _push_view(_caller())
+        _audit('personal_agent.profile.updated', identity.profile_id,
+               fields=sorted(payload))
         return ApiResponse.success(data, 'Personal Agent updated').to_response()
+    except host.PersonalAgentError as e:
+        return _error(e)
+
+
+def _push_view(caller) -> dict:
+    """当前用户主动推送的生效视图：设置值 + 线程是否在跑 + 上次推送时间。"""
+    from api import personal_agent_digest as digest
+    from api import personal_agent_host as pa_host
+    _, profile = pa_host.get_service()._owner_profile(caller, provision=True)
+    settings = digest.push_settings(profile)
+    in_process = digest.is_running()
+    result = {
+        'enabled': bool(settings['enabled']),
+        'interval_minutes': settings['interval_minutes'],
+        # 线程没起（多 worker / 运维关停）时不代表用户设置被忽略：
+        # 手动 POST /agents/personal/chat/digest 与 GET /reminders 仍会补发
+        'scheduler_running': in_process,
+        'effective': bool(settings['enabled']) and in_process,
+    }
+    last = digest.last_push_at(profile)
+    result['last_push_at'] = last.isoformat() if last else None
+    return result
+
+
+@agents_bp.route('/personal/push', methods=['GET'])
+@unified_auth_required
+def get_personal_agent_push():
+    """查看主动推送是否生效（设置、线程状态、上次推送时间）。"""
+    try:
+        return ApiResponse.success(_push_view(_caller()),
+                                   'Personal Agent push settings').to_response()
     except host.PersonalAgentError as e:
         return _error(e)
 
