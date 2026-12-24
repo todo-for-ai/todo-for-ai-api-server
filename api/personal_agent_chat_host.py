@@ -733,14 +733,19 @@ class PlatformToolHost(ToolHost):
         project = self._resolve_project(arguments.get('project_id'))
         content = (arguments.get('content') or '').strip()
         priority = (arguments.get('priority') or 'medium').lower()
+        due = _parse_due_date(arguments.get('due_date'))
         try:
             task = Task.create(
                 project_id=project.id,
-                owner_id=project.owner_id,
+                # 任务归**说话的人**，而不是项目所有者：此前写成
+                # project.owner_id，导致在别人项目里建的任务不归自己，
+                # 助手事后「列我的任务」看不到自己刚建的。
+                owner_id=self.user.id,
                 title=title[:500],
                 content=content,
                 status=_models.TaskStatus.TODO,
                 priority=_models.TaskPriority(priority),
+                due_date=due,
                 revision=1,
                 is_ai_task=False,
                 creator_id=self.user.id,
@@ -752,8 +757,10 @@ class PlatformToolHost(ToolHost):
         except ValueError:
             db.session.rollback()
             raise PersonalAgentError(f'未知优先级：{priority}')
+        due_text = (f'，截止 {task.due_date.strftime("%Y-%m-%d")}'
+                    if task.due_date else '')
         return (f'已创建任务 #{task.id}「{task.title}」'
-                f'（项目 {project.id}，优先级 {priority}）')
+                f'（项目 {project.id}，优先级 {priority}{due_text}）')
 
     def _list_my_tasks(self, arguments: Dict[str, Any]) -> str:
         Task = _models.Task
@@ -1108,6 +1115,26 @@ def _tool_calls_from_openai(raw) -> tuple:
             call_id=item.get('id') or f'call_{i}',
         ))
     return tuple(calls)
+
+
+def _parse_due_date(raw):
+    """把模型给的截止日期解析成 naive datetime。
+
+    支持 ``2026-12-20`` / ``2026-12-20 18:00`` / ISO 带时区；空值返回 None。
+    死日期不能悄悄丢掉——此前 create_task 收了 due_date 却根本没写库，
+    用户以为定了截止，事后「按截止排」全是无期限。
+    """
+    text = str(raw or '').strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace('Z', '+00:00'))
+    except ValueError:
+        raise PersonalAgentError(
+            f'截止日期格式不对：{text}（用 2026-12-20 或 2026-12-20 18:00）')
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(_local_tz()).replace(tzinfo=None)
+    return parsed
 
 
 def _project_accessible(user, project) -> bool:
