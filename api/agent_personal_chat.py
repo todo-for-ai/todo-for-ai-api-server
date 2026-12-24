@@ -44,12 +44,15 @@ def agent_personal_chat():
     try:
         payload = _body()
         unknown = sorted(set(payload) - {'text', 'conversation_id', 'task_id',
-                                         'project_id', 'metadata'})
+                                         'project_id', 'metadata', 'attachments'})
         if unknown:
             raise PersonalAgentError(f'unknown fields: {", ".join(unknown)}')
         text = (payload.get('text') or '').strip()
         if not text:
             raise PersonalAgentError('text is required')
+        attachments = payload.get('attachments') or []
+        if not isinstance(attachments, list):
+            raise PersonalAgentError('attachments must be an array')
         agent = g.current_agent
         owner_id = getattr(agent, 'owner_id', None)
         if owner_id is None:
@@ -66,6 +69,7 @@ def agent_personal_chat():
             conversation_id=_int_field(payload, 'conversation_id'),
             task_id=_int_field(payload, 'task_id'),
             project_id=_int_field(payload, 'project_id'),
+            attachments=attachments,
             metadata=meta,
         )
         reply = chat_host.service_for(owner).send(owner, turn, with_tools=False)

@@ -176,6 +176,40 @@ def test_chat_persists_turn_and_returns_reply(client, db_session, monkeypatch):
     assert resp2.get_json()["data"]["conversation"]["id"] == conv_id
 
 
+def test_chat_attachments_reach_the_model(client, db_session, monkeypatch):
+    """REST 收下附件后必须真的进 prompt，而不是只落进 metadata。"""
+    from personal_agent.contracts_chat import LLMResult
+    llm = ScriptedLLM([LLMResult(text="我看了引用。", model="scripted")])._install(monkeypatch)
+    user, _, _ = _make_model_ready(db_session)
+    _provision(client, user)
+
+    resp = client.post(f"{BASE_URL}/agents/personal/chat",
+                       json={"text": "按这份清单核对一下", "attachments": [
+                           {"type": "task", "id": 9001, "title": "上线检查单"},
+                           {"type": "file", "path": "docs/runbook.md",
+                            "content": "回滚：先切流再回滚"},
+                       ]}, headers=_headers(user))
+    assert resp.status_code == 200, resp.get_json()
+    joined = "\n".join(str(m.get("content") or "") for m in llm.requests[0].messages)
+    assert "任务#9001" in joined and "上线检查单" in joined
+    assert "docs/runbook.md" in joined and "先切流再回滚" in joined
+    msgs = client.get(
+        f"{BASE_URL}/agents/personal/conversations/"
+        f"{resp.get_json()['data']['conversation']['id']}/messages",
+        headers=_headers(user)).get_json()["data"]["items"]
+    assert msgs[0]["content"] == "按这份清单核对一下"
+    assert msgs[0]["metadata"]["attachment_context"]
+
+
+def test_chat_rejects_non_array_attachments(client, db_session):
+    user, _, _ = _make_model_ready(db_session)
+    _provision(client, user)
+    resp = client.post(f"{BASE_URL}/agents/personal/chat",
+                       json={"text": "看图", "attachments": "not-a-list"},
+                       headers=_headers(user))
+    assert resp.status_code == 400
+
+
 def test_chat_requires_text(client, db_session):
     user, _, _ = _make_model_ready(db_session)
     _provision(client, user)
