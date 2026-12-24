@@ -133,7 +133,7 @@ Dockerfile 都会把 `vendor/` 复制到 `/app/vendor`。升级流程：在
 python3 -m pytest tests/unit/api/test_personal_agent_api.py \
                  tests/unit/api/test_agent_personal_runtime_api.py \
                  tests/unit/api/test_personal_agent_chat_api.py -q --no-cov
-# 主动推送（开关/间隔/调度/去重）：21 条
+# 主动推送（开关/间隔/调度/去重）：23 条
 python3 -m pytest tests/unit/api/test_personal_agent_digest.py -q --no-cov
 # 独立包：57 条
 cd ../personal-agent-backend && PYTHONPATH=src python3 -m pytest -q
