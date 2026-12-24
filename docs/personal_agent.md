@@ -122,7 +122,7 @@ v0.1 的个人代理只有「协作骨架」（画像/记忆/私信/委托）。
 
 独立包源码仓库是 `todo-for-ai/personal-agent-backend`（原 `personal-agent`），
 `requirements.txt` 仍用**仓库内 vendored wheel**
-（`vendor/personal_agent-0.2.1-py3-none-any.whl`，分发包名未变）；两个
+（`vendor/personal_agent-0.3.0-py3-none-any.whl`，分发包名未变）；两个
 Dockerfile 都会把 `vendor/` 复制到 `/app/vendor`。升级流程：在
 `personal-agent-backend` 打 tag → `pip wheel --no-deps -w vendor` → 提交新 wheel 并同步 requirements。
 
@@ -135,6 +135,24 @@ python3 -m pytest tests/unit/api/test_personal_agent_api.py \
                  tests/unit/api/test_personal_agent_chat_api.py -q --no-cov
 # 主动推送（开关/间隔/调度/去重）：23 条
 python3 -m pytest tests/unit/api/test_personal_agent_digest.py -q --no-cov
-# 独立包：57 条
+# 记忆人工编辑（PATCH /agents/personal/memories/:id）：16 条
+python3 -m pytest tests/unit/api/test_personal_agent_memory_edit.py -q --no-cov
+# 独立包：71 条（含契约层 edit_memory 探针）
 cd ../personal-agent-backend && PYTHONPATH=src python3 -m pytest -q
 ```
+
+## 个人记忆编辑（纠正回路）
+
+`PATCH /todo-for-ai/api/v1/agents/personal/memories/<id>` 改一条记忆：
+
+```json
+{"title": "周报偏好", "content": "先给结论，再给风险，最后给下一步", "kind": "preference", "confidence": 90}
+```
+
+- 只改传进来的字段，没传的保持原样；四个字段都不传 → 400（不写库）。
+- 成功后该条 `human_edited=true`，去重键按新内容重算（之后用相同内容
+  再 `POST` 会命中这一条，而不是新建/撞旧键）。
+- 标题/正文不能改成空串（要删就用 `DELETE` 遗忘）；`confidence` 必须是
+  0..100 的整数；未知字段（含 `human_edited`）一律 400，不能由客户端伪造标记。
+- 记忆不存在 / 不属于本人 / 已遗忘 → 404（不泄漏存在性）。
+- 网页端记忆卡片支持就地编辑；CLI 用 `nova memory --edit <id>`。

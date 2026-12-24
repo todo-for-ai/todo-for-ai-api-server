@@ -255,6 +255,74 @@ def add_personal_memory():
         return _error(e)
 
 
+@agents_bp.route('/personal/memories/<int:memory_id>', methods=['PATCH'])
+@unified_auth_required
+def edit_personal_memory(memory_id: int):
+    """人工纠正一条记忆：只改传进来的字段，成功后标记 human_edited。
+
+    - 未知字段直接 400（避免把 ``human_edited`` 之类的标记由客户端伪造）；
+    - 记忆不存在/不属于本人 → 404（不泄漏存在性）；
+    - 标题/正文被改成空串 → 400（要删就用 DELETE 遗忘）。
+    """
+    try:
+        payload = _body()
+        own = _unknown(payload, {'title', 'content', 'kind', 'confidence'})
+        if own is not None:
+            return own
+        fields = {}
+        for key in ('title', 'content'):
+            if key in payload:
+                value = payload[key]
+                if not isinstance(value, str) or not value.strip():
+                    return ApiResponse.error(
+                        f'{key} cannot be empty', 400,
+                        error_details={'code': 'MEMORY_FIELD_EMPTY'},
+                    ).to_response()
+                fields[key] = value.strip()
+        if 'kind' in payload:
+            value = payload['kind']
+            if not isinstance(value, str) or not value.strip():
+                return ApiResponse.error(
+                    'kind cannot be empty', 400,
+                    error_details={'code': 'MEMORY_FIELD_EMPTY'},
+                ).to_response()
+            fields['kind'] = value.strip()
+        if 'confidence' in payload:
+            raw = payload['confidence']
+            if isinstance(raw, bool):
+                return ApiResponse.error(
+                    'confidence must be an integer', 400,
+                    error_details={'code': 'MEMORY_CONFIDENCE_INVALID'},
+                ).to_response()
+            try:
+                confidence = int(raw)
+            except (TypeError, ValueError):
+                return ApiResponse.error(
+                    'confidence must be an integer', 400,
+                    error_details={'code': 'MEMORY_CONFIDENCE_INVALID'},
+                ).to_response()
+            if not 0 <= confidence <= 100:
+                return ApiResponse.error(
+                    'confidence must be within 0..100', 400,
+                    error_details={'code': 'MEMORY_CONFIDENCE_INVALID'},
+                ).to_response()
+            fields['confidence'] = confidence
+        if not fields:
+            return ApiResponse.error(
+                'nothing to update: title/content/kind/confidence are all missing',
+                400, error_details={'code': 'MEMORY_NO_FIELDS'},
+            ).to_response()
+        item = _svc().edit_memory(_caller(), memory_id, **fields)
+        if item is None:
+            return ApiResponse.not_found('memory not found').to_response()
+        _audit('personal_agent.memory.edited', memory_id,
+               fields=sorted(fields))
+        return ApiResponse.success({'memory': item.to_dict()},
+                                   'Memory updated').to_response()
+    except host.PersonalAgentError as e:
+        return _error(e)
+
+
 @agents_bp.route('/personal/memories/<int:memory_id>', methods=['DELETE'])
 @unified_auth_required
 def delete_personal_memory(memory_id: int):
