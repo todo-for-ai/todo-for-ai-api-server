@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from flask import g
@@ -696,6 +696,10 @@ def parse_reminder_fire_at(raw) -> datetime:
     text = str(raw or '').strip()
     if not text:
         raise PersonalAgentError('fire_at is required')
+    # 只给「15:00」时按今天算：用户说「下午三点提醒我」就是这个意思，
+    # 让调用方（网页/MCP/CLI）自己去拼日期只会拼错。
+    if len(text) <= 8 and ':' in text and '-' not in text and '/' not in text:
+        text = f'{local_now().strftime("%Y-%m-%d")} {text}'
     try:
         parsed = datetime.fromisoformat(text.replace('Z', '+00:00'))
     except ValueError:
@@ -719,15 +723,22 @@ def set_reminder_for_user(user, *, profile=None, content=None, fire_at=None,
         text = text[:2000]
 
     when_local = parse_reminder_fire_at(fire_at)
-    if when_local < local_now():
-        raise PersonalAgentError(
-            f'提醒时间已过去：{when_local.strftime("%Y-%m-%d %H:%M")}。'
-            '既然已经过了，请直接说明要做什么，或用「明天/稍后」重新定。')
-    when_utc = local_to_utc(when_local)
 
     rule = str(repeat or 'none').strip().lower()
     if rule not in REMINDER_REPEAT_VALUES:
         raise PersonalAgentError(f'未知重复规则：{rule}（可用 none / daily）')
+
+    # 每天重复的提醒，今天这个点已经过了就顺延到明天——「每天 9:30 站会」
+    # 下午才设上完全正常，报错只会让人以为设不成。
+    if when_local < local_now():
+        if rule == 'daily':
+            while when_local < local_now():
+                when_local = when_local + timedelta(days=1)
+        else:
+            raise PersonalAgentError(
+                f'提醒时间已过去：{when_local.strftime("%Y-%m-%d %H:%M")}。'
+                '既然已经过了，请直接说明要做什么，或用「明天/稍后」重新定。')
+    when_utc = local_to_utc(when_local)
 
     task = None
     if task_id is not None:
