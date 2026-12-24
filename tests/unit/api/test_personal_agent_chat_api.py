@@ -9,6 +9,7 @@
 import itertools
 import json
 import uuid
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -480,6 +481,10 @@ def test_set_and_fire_reminder(client, db_session):
     assert "已设置提醒" in out
     reminder = PersonalAgentReminder.query.filter_by(user_id=user.id).one()
 
+    # 本地时间入参要换算成 UTC 存库（+08:00 本机差 8 小时，这正是曾经晚 8 小时触发的 bug）
+    assert abs((reminder.fire_at - datetime.utcnow()).total_seconds()
+               - 5 * 60) < 120
+
     # 人为把它推到到期时间之前再触发
     reminder.fire_at = datetime.utcnow() - timedelta(seconds=1)
     db_session.commit()
@@ -551,6 +556,100 @@ def test_cancel_reminder(client, db_session):
     assert '已取消' in out
     assert reminder.status == 'cancelled'
 
+
+def test_current_time_reports_timezone(client, db_session):
+    """模型拼 fire_at 全靠这句话：必须带上时区，否则相对时间会被算歪。"""
+    from api import personal_agent_chat_host as host
+    user, org, project = user_org_project(db_session)
+    _provision(client, user)
+    _, profile = host.service_for(user)._profile()
+    tools = host.PlatformToolHost(user, profile)
+    out = tools.run("current_time", {})
+    assert "UTC+" in out or "UTC-" in out
+
+
+def test_offset_in_fire_at_is_converted_to_local(client, db_session):
+    """显式带偏移的 fire_at 按偏移解释，展示回本地时间。"""
+    from api import personal_agent_chat_host as host
+    from models import PersonalAgentReminder
+    user, org, project = user_org_project(db_session)
+    _provision(client, user)
+    _, profile = host.service_for(user)._profile()
+    tools = host.PlatformToolHost(user, profile)
+    future = datetime.utcnow() + timedelta(days=3)
+    out = tools.run("set_reminder", {
+        "content": "跨时区",
+        "fire_at": future.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+    })
+    assert "已设置提醒" in out
+    row = PersonalAgentReminder.query.filter_by(user_id=user.id).one()
+    assert abs((row.fire_at - future).total_seconds()) < 60
+
+
+def test_reminder_rest_endpoints(client, db_session):
+    """客户端不必依赖模型：REST 能建/列/取消。"""
+    from api import personal_agent_chat_host as host
+    user, org, project = user_org_project(db_session)
+    _provision(client, user)
+    fire_at = (datetime.now() + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M")
+
+    resp = client.post(f"{BASE_URL}/agents/personal/reminders",
+                       json={"content": "喝口水", "fire_at": fire_at},
+                       headers=_headers(user))
+    assert resp.status_code == 200, resp.get_json()
+    data = resp.get_json()["data"]
+    assert data["status"] == "pending"
+    assert data["fire_at_local"].startswith(fire_at.replace(" ", "T")[:10])
+    rid = data["id"]
+
+    listed = client.get(f"{BASE_URL}/agents/personal/reminders",
+                        headers=_headers(user)).get_json()["data"]
+    assert [i["id"] for i in listed["items"]] == [rid]
+
+    cancelled = client.post(
+        f"{BASE_URL}/agents/personal/reminders/{rid}/cancel",
+        headers=_headers(user)).get_json()["data"]
+    assert cancelled["status"] == "cancelled"
+    assert client.get(f"{BASE_URL}/agents/personal/reminders",
+                      headers=_headers(user)).get_json()["data"]["items"] == []
+
+
+def test_reminder_list_fires_due_without_background_thread(client, db_session):
+    """调度线程默认关闭：访问列表时补发，否则提醒永远不响。"""
+    from api import personal_agent_chat_host as host
+    from models import PersonalAgentReminder
+    user, org, project = user_org_project(db_session)
+    _provision(client, user)
+    _, profile = host.service_for(user)._profile()
+    row = host.set_reminder_for_user(
+        user, profile=profile, content="补发我",
+        fire_at=(datetime.now() + timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M"))
+    row.fire_at = datetime.utcnow() - timedelta(seconds=1)
+    db_session.commit()
+
+    listed = client.get(f"{BASE_URL}/agents/personal/reminders",
+                        headers=_headers(user)).get_json()["data"]
+    assert listed["just_fired"] >= 1
+    db_session.refresh(row)
+    assert row.status == "fired"
+    fired = client.get(f"{BASE_URL}/agents/personal/reminders?include_fired=1",
+                       headers=_headers(user)).get_json()["data"]
+    assert [i["id"] for i in fired["items"]] == [row.id]
+
+
+def test_reminder_rejects_bad_input(client, db_session):
+    from api import personal_agent_chat_host as host
+    user, org, project = user_org_project(db_session)
+    _provision(client, user)
+    resp = client.post(f"{BASE_URL}/agents/personal/reminders",
+                       json={"content": "x", "fire_at": "不是时间"},
+                       headers=_headers(user))
+    assert resp.status_code == 400, resp.get_json()
+    resp = client.post(f"{BASE_URL}/agents/personal/reminders",
+                       json={"content": "x", "fire_at": "2026-12-25 10:00",
+                             "repeat": "weekly"},
+                       headers=_headers(user))
+    assert resp.status_code == 400, resp.get_json()
 
 def test_reminder_lands_in_current_conversation(client, db_session):
     """真实路径：通过对话（首轮会新建会话）设提醒，提醒要落在该会话，不是另起一条。"""

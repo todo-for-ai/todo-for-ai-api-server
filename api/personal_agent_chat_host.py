@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from flask import g
@@ -41,6 +41,39 @@ from services.ai.llm_service import llm_service
 import models as _models
 
 log = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# 时区：提醒的 fire_at 由用户按本机时间说，库里存 UTC
+# ---------------------------------------------------------------------------
+
+UTC_TZ = timezone.utc
+
+
+def _local_tz():
+    """系统本地时区（含当前 DST 偏移）。"""
+    return datetime.now().astimezone().tzinfo
+
+
+def local_now() -> datetime:
+    """当前本地 naive 时间（用户说「15:00」时的参照系）。"""
+    return datetime.now()
+
+
+def local_to_utc(moment: Optional[datetime]) -> Optional[datetime]:
+    """本地 naive → UTC naive（与 ``datetime.utcnow()`` 同一表示，便于与库里比较）。"""
+    if moment is None:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=_local_tz())
+    return moment.astimezone(UTC_TZ).replace(tzinfo=None)
+
+
+def utc_to_local(moment: Optional[datetime]) -> Optional[datetime]:
+    """库里 UTC naive → 本地 naive（展示/回填给用户时用）。"""
+    if moment is None:
+        return None
+    return moment.replace(tzinfo=UTC_TZ).astimezone(_local_tz()).replace(tzinfo=None)
 
 
 # ---------------------------------------------------------------------------
@@ -544,76 +577,32 @@ class PlatformToolHost(ToolHost):
         return '\n'.join(lines)
 
 
-    # ── 提醒 ─────────────────────────────────────────────
+    # ── 提醒（REST 与 LLM 工具共用同一路径，见 reminders 小节） ──
     def _set_reminder(self, arguments: Dict[str, Any]) -> str:
-        from models import PersonalAgentReminder
-        content = (arguments.get('content') or '').strip()
-        if not content:
-            raise PersonalAgentError('content is required')
-        raw = (arguments.get('fire_at') or '').strip()
-        if not raw:
-            raise PersonalAgentError('fire_at is required')
-        try:
-            fire_at = datetime.fromisoformat(raw.replace('Z', ''))
-        except ValueError:
-            raise PersonalAgentError(f'时间格式不对：{raw}（用 2026-12-18 15:00）')
-        now = datetime.now()
-        if fire_at < now:
-            raise PersonalAgentError(
-                f'提醒时间已过去：{raw}。既然已经过了，请直接说明要做什么，或用「明天/稍后」重新定。')
-        repeat = (arguments.get('repeat') or 'none').strip().lower()
-        if repeat not in ('none', 'daily'):
-            repeat = 'none'
-        task_id = arguments.get('task_id')
-        Task = _models.Task
-        if task_id is not None:
-            task = db.session.get(Task, int(task_id))
-            if task is None or int(task.owner_id or 0) != int(self.user.id):
-                raise PersonalAgentError(f'任务 #{task_id} 不存在或不属于你',
-                                         ErrorCode.NOT_FOUND)
-        row = PersonalAgentReminder(
-            user_id=int(self.user.id),
-            agent_id=int(self.profile.agent_id),
+        row = set_reminder_for_user(
+            self.user,
+            profile=self.profile,
+            content=arguments.get('content'),
+            fire_at=arguments.get('fire_at'),
+            repeat=arguments.get('repeat'),
+            task_id=arguments.get('task_id'),
             conversation_id=getattr(self, 'conversation_id', None),
-            task_id=int(task_id) if task_id is not None else None,
-            content=content,
-            fire_at=fire_at,
-            status='pending',
-            repeat=repeat,
-            payload={},
-            created_by=f'user:{self.user.id}',
         )
-        db.session.add(row)
-        db.session.commit()
-        return (f'已设置提醒 #{row.id}：{fire_at.strftime("%Y-%m-%d %H:%M")} — {content}'
-                + ('（每天重复）' if repeat == 'daily' else ''))
+        when = utc_to_local(row.fire_at)
+        return (f'已设置提醒 #{row.id}：{when.strftime("%Y-%m-%d %H:%M")} — {row.content}'
+                + ('（每天重复）' if row.repeat == 'daily' else ''))
 
     def _list_reminders(self, arguments: Dict[str, Any]) -> str:
-        from models import PersonalAgentReminder
-        rows = (PersonalAgentReminder.query
-                .filter(PersonalAgentReminder.user_id == int(self.user.id),
-                        PersonalAgentReminder.status == 'pending')
-                .order_by(PersonalAgentReminder.fire_at.asc()).limit(20).all())
+        rows = list_reminders_for_user(self.user)
         if not rows:
             return '（没有待触发的提醒）'
         return '\n'.join(
-            f'- #{r.id} {r.fire_at.strftime("%Y-%m-%d %H:%M")} — {r.content}'
+            f'- #{r.id} {utc_to_local(r.fire_at).strftime("%Y-%m-%d %H:%M")} — {r.content}'
             for r in rows)
 
     def _cancel_reminder(self, arguments: Dict[str, Any]) -> str:
-        from models import PersonalAgentReminder
-        rid = arguments.get('reminder_id')
-        if rid is None:
-            raise PersonalAgentError('reminder_id is required')
-        row = db.session.get(PersonalAgentReminder, int(rid))
-        if row is None or int(row.user_id) != int(self.user.id):
-            raise PersonalAgentError(f'提醒 #{rid} 不存在或不属于你',
-                                     ErrorCode.NOT_FOUND)
-        if row.status != 'pending':
-            return f'提醒 #{rid} 已经是 {row.status} 状态'
-        row.status = 'cancelled'
-        db.session.commit()
-        return f'已取消提醒 #{rid}'
+        row = cancel_reminder_for_user(self.user, arguments.get('reminder_id'))
+        return f'已取消提醒 #{row.id}'
 
     def _get_task(self, arguments: Dict[str, Any]) -> str:
         Task = _models.Task
@@ -633,9 +622,12 @@ class PlatformToolHost(ToolHost):
                 f'正文：\n{content or "（空）"}')
 
     def _current_time(self, arguments: Dict[str, Any]) -> str:
-        now = datetime.now()
+        now = local_now()
         weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
-        return f'{now.strftime("%Y-%m-%d %H:%M")}（{weekdays[now.weekday()]}）'
+        offset = now.astimezone().strftime('%z')
+        offset = f'{offset[:3]}:{offset[3:]}' if offset else '+00:00'
+        return (f'{now.strftime("%Y-%m-%d %H:%M")}（{weekdays[now.weekday()]}，'
+                f'时区 UTC{offset}）。用户说的「15:00」都按这个本地时间来理解。')
 
     def _update_task(self, arguments: Dict[str, Any]) -> str:
         Task = _models.Task
@@ -677,6 +669,138 @@ class PlatformToolHost(ToolHost):
         task.revision = (task.revision or 1) + 1
         db.session.commit()
         return f'已更新任务 #{task.id}「{task.title}」：' + '、'.join(changed)
+
+
+# ---------------------------------------------------------------------------
+# 提醒：REST 端点与 LLM 工具共用（客户端不必依赖模型才能设提醒）
+# ---------------------------------------------------------------------------
+
+REMINDER_REPEAT_VALUES = ('none', 'daily')
+
+
+def _reminder_owner_profile(user, profile=None):
+    """提醒必须挂在用户的个人代理上：没有就给一次 provision。"""
+    if profile is not None:
+        return profile
+    from personal_agent.platform.service import provision
+    profile, _created = provision(user)
+    return profile
+
+
+def parse_reminder_fire_at(raw) -> datetime:
+    """把用户说的触发时间解析成**本地 naive 时间**。
+
+    支持 ``2026-12-25 15:00``、``2026-12-25T15:00``、带秒、带 ``Z``/偏移。
+    带偏移的时间先换算到本地，避免出现「说好的 15 点，实际 23 点」。
+    """
+    text = str(raw or '').strip()
+    if not text:
+        raise PersonalAgentError('fire_at is required')
+    try:
+        parsed = datetime.fromisoformat(text.replace('Z', '+00:00'))
+    except ValueError:
+        raise PersonalAgentError(
+            f'时间格式不对：{text}（用 2026-12-18 15:00 或 2026-12-18T15:00）')
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(_local_tz()).replace(tzinfo=None)
+    return parsed
+
+
+def set_reminder_for_user(user, *, profile=None, content=None, fire_at=None,
+                          repeat=None, task_id=None, conversation_id=None):
+    """建一条提醒。时间按用户本机时间口径解释，库里存 UTC。"""
+    from models import PersonalAgentReminder
+    profile = _reminder_owner_profile(user, profile)
+
+    text = str(content or '').strip()
+    if not text:
+        raise PersonalAgentError('content is required')
+    if len(text) > 2000:
+        text = text[:2000]
+
+    when_local = parse_reminder_fire_at(fire_at)
+    if when_local < local_now():
+        raise PersonalAgentError(
+            f'提醒时间已过去：{when_local.strftime("%Y-%m-%d %H:%M")}。'
+            '既然已经过了，请直接说明要做什么，或用「明天/稍后」重新定。')
+    when_utc = local_to_utc(when_local)
+
+    rule = str(repeat or 'none').strip().lower()
+    if rule not in REMINDER_REPEAT_VALUES:
+        raise PersonalAgentError(f'未知重复规则：{rule}（可用 none / daily）')
+
+    task = None
+    if task_id is not None:
+        Task = _models.Task
+        task = db.session.get(Task, int(task_id))
+        if task is None or int(task.owner_id or 0) != int(user.id):
+            raise PersonalAgentError(f'任务 #{task_id} 不存在或不属于你',
+                                     ErrorCode.NOT_FOUND)
+
+    row = PersonalAgentReminder(
+        user_id=int(user.id),
+        agent_id=int(profile.agent_id),
+        conversation_id=int(conversation_id) if conversation_id else None,
+        task_id=int(task_id) if task_id is not None else None,
+        content=text,
+        fire_at=when_utc,
+        status='pending',
+        repeat=rule,
+        payload={},
+        created_by=f'user:{user.id}',
+    )
+    db.session.add(row)
+    db.session.commit()
+    return row
+
+
+def list_reminders_for_user(user, *, include_fired: bool = False, limit: int = 50):
+    """列提醒：默认只看 pending，按触发时间升序。"""
+    from models import PersonalAgentReminder
+    query = PersonalAgentReminder.query.filter(
+        PersonalAgentReminder.user_id == int(user.id))
+    if not include_fired:
+        query = query.filter(PersonalAgentReminder.status == 'pending')
+    return query.order_by(PersonalAgentReminder.fire_at.asc()) \
+        .limit(max(1, min(200, int(limit or 50)))).all()
+
+
+def cancel_reminder_for_user(user, reminder_id) -> Any:
+    """取消一条 pending 提醒；已触发/已取消的不是错误，原样说明。"""
+    from models import PersonalAgentReminder
+    if reminder_id is None:
+        raise PersonalAgentError('reminder_id is required')
+    try:
+        rid = int(reminder_id)
+    except (TypeError, ValueError):
+        raise PersonalAgentError('reminder_id 必须是整数')
+    row = db.session.get(PersonalAgentReminder, rid)
+    if row is None or int(row.user_id) != int(user.id):
+        raise PersonalAgentError(f'提醒 #{rid} 不存在或不属于你',
+                                 ErrorCode.NOT_FOUND)
+    if row.status == 'cancelled':
+        return row
+    if row.status != 'pending':
+        raise PersonalAgentError(
+            f'提醒 #{rid} 已经是 {row.status} 状态，无法取消',
+            ErrorCode.CONFLICT)
+    row.status = 'cancelled'
+    db.session.commit()
+    return row
+
+
+def reminder_to_dict(row) -> Dict[str, Any]:
+    """给客户端的提醒视图：本地时间口径，并带上与当前时间的距离。"""
+    fire_local = utc_to_local(row.fire_at)
+    data = row.to_dict()
+    data.pop('user_id', None)
+    data.pop('agent_id', None)
+    data['fire_at_local'] = fire_local.isoformat()
+    data['seconds_left'] = (
+        int((row.fire_at - datetime.utcnow()).total_seconds())
+        if row.status == 'pending' else None
+    )
+    return data
 
 
 def _tool_calls_from_openai(raw) -> tuple:
