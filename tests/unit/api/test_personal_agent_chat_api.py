@@ -557,6 +557,19 @@ def test_cancel_reminder(client, db_session):
     assert reminder.status == 'cancelled'
 
 
+def test_daily_reminder_in_the_past_rolls_to_tomorrow(client, db_session):
+    """下午设「每天 9:30 站会」应顺延到明天，而不是报「时间已过去」。"""
+    from api import personal_agent_chat_host as host
+    from models import PersonalAgentReminder
+    user, org, project = user_org_project(db_session)
+    _provision(client, user)
+    _, profile = host.service_for(user)._profile()
+    row = host.set_reminder_for_user(
+        user, profile=profile, content='站会', fire_at='00:01', repeat='daily')
+    assert row.fire_at > datetime.utcnow()
+    assert PersonalAgentReminder.query.filter_by(user_id=user.id).count() == 1
+
+
 def test_current_time_reports_timezone(client, db_session):
     """模型拼 fire_at 全靠这句话：必须带上时区，否则相对时间会被算歪。"""
     from api import personal_agent_chat_host as host
