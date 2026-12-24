@@ -63,6 +63,42 @@ def _stream_error_text(parsed) -> str:
     return (message or '上游返回错误')[:300]
 
 
+_RETRY_BACKOFF_SECONDS = 2.0
+
+_RETRYABLE_ERROR_CODES = ('STREAM_NETWORK',)
+_RATE_LIMIT_HINTS = ('concurrency', 'rate_limit', 'rate limit', 'too many',
+                     'try again', 'retry', 'overloaded', 'busy')
+_RETRYABLE_STATUS = (429, 500, 502, 503, 504)
+
+
+def _rate_limited(parsed) -> bool:
+    """错误帧是不是限流/瞬时过载（值得等两秒再试一次）。"""
+    err = (parsed or {}).get('error')
+    text = ''
+    if isinstance(err, dict):
+        text = f'{err.get("code") or ""} {err.get("type") or ""} {err.get("message") or ""}'
+    elif isinstance(err, str):
+        text = err
+    text = text.lower()
+    return any(h in text for h in _RATE_LIMIT_HINTS)
+
+
+def _retryable(error: Optional[PersonalAgentError]) -> bool:
+    """只有「还没开始输出、且明确是瞬时故障」才重试。
+
+    鉴权失败、配置缺失、预算超限重试没有意义；已经吐出正文再重试会
+    把同一段话重复给用户。
+    """
+    if error is None:
+        return False
+    details = error.details or {}
+    if details.get('error_code') == 'STREAM_HTTP':
+        return int(details.get('status') or 0) in _RETRYABLE_STATUS
+    if details.get('error_code') in _RETRYABLE_ERROR_CODES:
+        return True
+    return bool(details.get('retryable'))
+
+
 # ---------------------------------------------------------------------------
 # 时区：提醒的 fire_at 由用户按本机时间说，库里存 UTC
 # ---------------------------------------------------------------------------
@@ -193,7 +229,38 @@ class PlatformLLMPort(LLMPort):
         }
 
     def _stream_frames(self, spec: Dict[str, Any]):
-        """HTTP 层：把上游 SSE 帧解析成事件（纯 I/O，不含记账）。"""
+        """HTTP 层：把上游 SSE 帧解析成事件（纯 I/O，不含记账）。
+
+        网关对单账号有并发限流（例如 Sub2API 的 gateway_concurrency_limit），
+        几秒钟后就会恢复。这里对「限流 / 5xx / 连接中断」做一次短退避重试：
+        用户不该因为一个瞬时的 429 就白等一场；重试仍失败才把原因抛出去。
+        """
+        attempts = 2
+        for attempt in range(attempts):
+            last_error: Optional[PersonalAgentError] = None
+            yielded = False
+            try:
+                for event in self._stream_attempt(spec):
+                    yielded = True
+                    yield event
+                return
+            except PersonalAgentError as exc:
+                last_error = exc
+            except Exception as exc:  # noqa: BLE001 — 连接中断也要能重试
+                last_error = PersonalAgentError(
+                    f'模型连接中断：{str(exc)[:200]}', ErrorCode.UNAVAILABLE,
+                    details={'error_code': 'STREAM_NETWORK'})
+            # 只要已经往用户那边产出过正文，就不能重试：那会重复输出。
+            if yielded or not _retryable(last_error):
+                raise last_error from None
+            if attempt + 1 < attempts:
+                log.warning('personal_agent.stream.retry attempt=%s reason=%s',
+                            attempt + 1, str(last_error)[:160])
+                time.sleep(_RETRY_BACKOFF_SECONDS)
+        raise last_error  # 理论不可达（循环末轮必 raise）
+
+    def _stream_attempt(self, spec: Dict[str, Any]):
+        """单次请求：把上游 SSE 帧解析成事件。"""
         import json as _json
         import requests as _requests
         headers = {'Authorization': f'Bearer {spec["api_key"]}',
@@ -203,7 +270,9 @@ class PlatformLLMPort(LLMPort):
             if resp.status_code != 200:
                 raise PersonalAgentError(
                     f'模型返回 {resp.status_code}: {(resp.text or "")[:300]}',
-                    ErrorCode.UNAVAILABLE)
+                    ErrorCode.UNAVAILABLE,
+                    details={'error_code': 'STREAM_HTTP',
+                             'status': resp.status_code})
             pending = b''
             data_lines: List[str] = []
             # 上游（网关/NLB）会用 `event: error` 包一层错误体，形状是
@@ -235,7 +304,8 @@ class PlatformLLMPort(LLMPort):
                                 _stream_error_text(parsed),
                                 ErrorCode.UNAVAILABLE,
                                 details={'error_code': 'STREAM_ERROR',
-                                         'event': name or 'error'})
+                                         'event': name or 'error',
+                                         'retryable': _rate_limited(parsed)})
                         if parsed.get('usage'):
                             yield ('usage', parsed['usage'])
                         choice = (parsed.get('choices') or [{}])[0] or {}
