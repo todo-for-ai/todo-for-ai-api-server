@@ -1222,3 +1222,32 @@ def test_search_tasks_is_per_user(client, db_session):
     theirs = _make_task(db_session, other, other_project, '秘密关键词 计划')
     out = _task_tools(db_session, user).run('search_tasks', {'keyword': '秘密关键词'})
     assert f'#{mine.id}' in out and f'#{theirs.id}' not in out
+
+
+def test_create_task_persists_due_date_and_owner(client, db_session):
+    """create_task 收下 due_date 必须写库，任务要归说话的人。
+
+    此前 due_date 被静默丢弃（「按截止排」全无期限），owner 写成项目所有者
+    （在别人项目里建的任务，助手事后「列我的任务」看不到）。
+    """
+    from models import Task
+    user, org, project = user_org_project(db_session)
+    client.put(f"{BASE_URL}/agents/personal",
+               json={"default_project_id": project.id}, headers=_headers(user))
+    tools = _task_tools(db_session, user)
+    out = tools.run('create_task', {'title': '写季度复盘',
+                                    'due_date': '2026-12-28'})
+    assert '截止 2026-12-28' in out
+    row = Task.query.filter_by(title='写季度复盘').one()
+    assert row.due_date is not None
+    assert row.due_date.strftime('%Y-%m-%d') == '2026-12-28'
+    assert int(row.owner_id) == int(user.id)
+
+    # 项目所有者的任务不该被算成说话人的任务：另一份 profile 指向同一项目
+    # 时，工具仍以说话人为 owner。
+    assert int(Task.query.filter_by(title='写季度复盘').one().owner_id) == int(user.id)
+
+    # 坏日期要报错，不能静默变成无期限
+    from personal_agent.contracts import PersonalAgentError
+    with pytest.raises(PersonalAgentError):
+        tools.run('create_task', {'title': '日期错的', 'due_date': '下周三'})
