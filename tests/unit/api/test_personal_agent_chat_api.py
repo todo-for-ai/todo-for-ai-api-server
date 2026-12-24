@@ -948,3 +948,150 @@ def test_rename_conversation_endpoint(client, db_session):
     r2 = client.patch(f"{BASE_URL}/agents/personal/conversations/{conv['id']}",
                       json={"title": "x"}, headers=_headers(other))
     assert r2.status_code == 404
+
+
+# ── 重试策略：最多 3 次、指数退避、尝试次数记账 ─────────────────────
+
+def test_stream_gives_up_after_three_retries_and_reports_attempt(
+        client, db_session, monkeypatch):
+    """连续限流时要真的试满 3 次（此前只试 2 次），并把 attempt 带回上层。"""
+    from api import personal_agent_chat_host as host
+    from personal_agent.contracts_chat import LLMRequest
+
+    responses = [(b'{"error":{"message":"rate limited"}}', 429)] * 4
+    port = _stream_port_with_responses(db_session, monkeypatch, responses)
+    with pytest.raises(host.PersonalAgentError) as ei:
+        list(port.stream(LLMRequest(messages=[{'role': 'user', 'content': 'hi'}])))
+    assert ei.value.details.get('attempt') == 4, ei.value.details
+    assert responses == [], '应该恰好消耗 1 次首发 + 3 次重试'
+
+
+def test_stream_succeeds_on_second_retry_stops_early(client, db_session, monkeypatch):
+    """第 2 次尝试成功就够了：不该把剩下的重试也发出去。"""
+    from personal_agent.contracts_chat import LLMRequest
+    responses = [
+        (b'{"error":{"message":"rate limited"}}', 429),
+        (b'{"error":{"message":"rate limited"}}', 429),
+        (('data: {"choices":[{"index":0,"delta":{"content":"终于"}}]}\n\n'
+          'data: [DONE]\n\n').encode('utf-8'), 200),
+        (b'{"error":{"message":"rate limited"}}', 429),
+    ]
+    port = _stream_port_with_responses(db_session, monkeypatch, responses)
+    events = list(port.stream(LLMRequest(messages=[{'role': 'user', 'content': 'hi'}])))
+    assert ('text_delta', '终于') in events
+    assert len(responses) == 1, '成功后剩余响应不该被消耗'
+
+
+def test_stream_backoff_grows_exponentially(monkeypatch):
+    """退避必须是递增的（1s/2s/4s），不能是三条固定的 2s。"""
+    from api import personal_agent_chat_host as host
+    waits = []
+
+    def _sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(host.time, 'sleep', _sleep)
+    cls = host.PlatformLLMPort.__new__(host.PlatformLLMPort)
+    class _Always429:
+        def __call__(self, spec):
+            raise host.PersonalAgentError(
+                '模型返回 429', host.ErrorCode.UNAVAILABLE,
+                details={'error_code': 'STREAM_HTTP', 'status': 429})
+            yield  # pragma: no cover
+    cls._stream_attempt = _Always429()
+    with pytest.raises(host.PersonalAgentError) as ei:
+        list(host.PlatformLLMPort._stream_frames(cls, {}))
+    assert ei.value.details.get('attempt') == host._MAX_RETRIES + 1
+    assert waits == [1.0, 2.0, 4.0], waits
+
+
+def test_complete_retries_rate_limit_then_succeeds(client, db_session, monkeypatch):
+    """非流式 call() 此前完全不重试：一次 429 就让整轮对话失败。"""
+    from api import personal_agent_chat_host as host
+    from personal_agent.contracts_chat import LLMRequest
+
+    calls = []
+
+    def _call(**kwargs):
+        calls.append(kwargs)
+        if len(calls) < 2:
+            return {'success': False, 'error': 'Provider rate limit exceeded',
+                    'error_code': 1003}
+        return {'success': True, 'data': '好的', 'model': 'm',
+                'usage': {'prompt_tokens': 3, 'completion_tokens': 2}}
+
+    monkeypatch.setattr(host.time, 'sleep', lambda _s: None)
+    user, _, _ = _make_model_ready(db_session)
+    port = host.PlatformLLMPort(user.id, service=type('S', (), {'call': staticmethod(_call)})())
+    result = port.complete(LLMRequest(messages=[{'role': 'user', 'content': 'hi'}]))
+    assert result.text == '好的'
+    assert len(calls) == 2
+
+
+def test_complete_reports_attempt_after_exhaustion(client, db_session, monkeypatch):
+    from api import personal_agent_chat_host as host
+    from personal_agent.contracts_chat import LLMRequest
+
+    calls = []
+
+    def _call(**kwargs):
+        calls.append(kwargs)
+        return {'success': False, 'error': 'API returned 503: upstream busy',
+                'error_code': 9999}
+
+    monkeypatch.setattr(host.time, 'sleep', lambda _s: None)
+    user, _, _ = _make_model_ready(db_session)
+    port = host.PlatformLLMPort(user.id, service=type('S', (), {'call': staticmethod(_call)})())
+    with pytest.raises(host.PersonalAgentError) as ei:
+        port.complete(LLMRequest(messages=[{'role': 'user', 'content': 'hi'}]))
+    assert len(calls) == host._MAX_RETRIES + 1
+    assert ei.value.details.get('attempt') == host._MAX_RETRIES + 1
+
+
+def test_complete_does_not_retry_config_errors(client, db_session, monkeypatch):
+    """没配模型重试三次只是浪费三倍等待时间。"""
+    from api import personal_agent_chat_host as host
+    from personal_agent.contracts_chat import LLMRequest
+
+    calls = []
+
+    def _call(**kwargs):
+        calls.append(kwargs)
+        return {'success': False, 'error': 'LLM API key not configured',
+                'error_code': 1001}
+
+    monkeypatch.setattr(host.time, 'sleep', lambda _s: None)
+    user, _, _ = _make_model_ready(db_session)
+    port = host.PlatformLLMPort(user.id, service=type('S', (), {'call': staticmethod(_call)})())
+    with pytest.raises(host.PersonalAgentError) as ei:
+        port.complete(LLMRequest(messages=[{'role': 'user', 'content': 'hi'}]))
+    assert len(calls) == 1
+    assert ei.value.details.get('attempt') == 1
+    assert ei.value.details.get('error_code') == 1001
+
+
+def test_failed_message_metadata_carries_attempt(client, db_session, monkeypatch):
+    """重试过仍失败 → 落库的失败消息 metadata 带 attempt。"""
+    from personal_agent.contracts import ErrorCode, PersonalAgentError
+
+    class _Port:
+        def complete(self, request):
+            raise PersonalAgentError('模型返回 429', ErrorCode.UNAVAILABLE,
+                                     details={'error_code': 'STREAM_HTTP',
+                                              'attempt': 4})
+
+        def stream(self, request):
+            raise PersonalAgentError('模型返回 429', ErrorCode.UNAVAILABLE,
+                                     details={'error_code': 'STREAM_HTTP',
+                                              'attempt': 4})
+
+    monkeypatch.setattr('api.personal_agent_chat_host.PlatformLLMPort',
+                        lambda *_a, **_kw: _Port())
+    user, _, _ = _make_model_ready(db_session)
+    _provision(client, user)
+    resp = client.post(f"{BASE_URL}/agents/personal/chat",
+                       json={"text": "重试也失败"}, headers=_headers(user))
+    assert resp.status_code == 200, resp.get_json()
+    meta = resp.get_json()["data"]["assistant_message"]["metadata"]
+    assert meta.get("attempt") == 4
+    assert meta.get("error_code") == "STREAM_HTTP"

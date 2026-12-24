@@ -63,12 +63,39 @@ def _stream_error_text(parsed) -> str:
     return (message or '上游返回错误')[:300]
 
 
-_RETRY_BACKOFF_SECONDS = 2.0
+_RETRY_BACKOFF_SECONDS = 1.0
+# 首次之外最多重试几次（退避 1s → 2s → 4s，总等待 7s 以内）。
+_MAX_RETRIES = 3
 
 _RETRYABLE_ERROR_CODES = ('STREAM_NETWORK',)
 _RATE_LIMIT_HINTS = ('concurrency', 'rate_limit', 'rate limit', 'too many',
                      'try again', 'retry', 'overloaded', 'busy')
 _RETRYABLE_STATUS = (429, 500, 502, 503, 504)
+
+# 非流式 call() 的错误码（services.ai.errors.AIErrorCode 的整数值）：
+# 1003 限流 / 1004 超时 / 1005 网络。5xx 在平台侧被归成 9999 UNKNOWN_ERROR，
+# 只能靠消息里的 "API returned 5xx" 认出来。
+_RETRYABLE_AI_CODES = (1003, 1004, 1005)
+_RETRYABLE_MESSAGE_HINTS = ('api returned 500', 'api returned 502',
+                            'api returned 503', 'api returned 504',
+                            'rate limit', 'timeout')
+
+
+def _result_retryable(result: Dict[str, Any]) -> bool:
+    """非流式 call() 的失败结果值不值得再试一次（限流/超时/5xx/网络）。"""
+    try:
+        code = int(result.get('error_code'))
+    except (TypeError, ValueError):
+        code = None
+    if code in _RETRYABLE_AI_CODES:
+        return True
+    text = str(result.get('error') or '').lower()
+    return any(h in text for h in _RETRYABLE_MESSAGE_HINTS)
+
+
+def _backoff_seconds(retry_idx: int) -> float:
+    """第 retry_idx 次重试前的等待（0 基）：1s、2s、4s。"""
+    return _RETRY_BACKOFF_SECONDS * (2 ** max(0, int(retry_idx)))
 
 
 def _rate_limited(parsed) -> bool:
@@ -171,12 +198,25 @@ class PlatformLLMPort(LLMPort):
                 {'type': 'function', 'function': spec.to_dict()}
                 for spec in request.tools
             ]
-        result = self.service.call(**call_kwargs)
+        result: Dict[str, Any] = {}
+        attempt_no = 0
+        for attempt_no in range(1, _MAX_RETRIES + 2):
+            result = self.service.call(**call_kwargs)
+            if result.get('success'):
+                break
+            if not _result_retryable(result) or attempt_no > _MAX_RETRIES:
+                break
+            wait = _backoff_seconds(attempt_no - 1)
+            log.warning('personal_agent.complete.retry attempt=%s wait=%ss reason=%s',
+                        attempt_no, wait, str(result.get('error'))[:160])
+            time.sleep(wait)
         if not result.get('success'):
             raise PersonalAgentError(
                 result.get('error') or 'LLM call failed',
                 ErrorCode.UNAVAILABLE,
-                details={'error_code': result.get('error_code')},
+                details={'error_code': result.get('error_code'),
+                         'attempt': attempt_no,
+                         'retryable': _result_retryable(result)},
             )
         return LLMResult(
             text=result.get('data') or '',
@@ -232,12 +272,14 @@ class PlatformLLMPort(LLMPort):
         """HTTP 层：把上游 SSE 帧解析成事件（纯 I/O，不含记账）。
 
         网关对单账号有并发限流（例如 Sub2API 的 gateway_concurrency_limit），
-        几秒钟后就会恢复。这里对「限流 / 5xx / 连接中断」做一次短退避重试：
-        用户不该因为一个瞬时的 429 就白等一场；重试仍失败才把原因抛出去。
+        几秒钟后就会恢复。这里对「限流 / 5xx / 连接中断」做指数退避重试
+        （最多 ``_MAX_RETRIES`` 次：等 1s、2s、4s），用户不该因为一个瞬时的
+        429 就白等一场；重试仍失败才把原因和尝试次数抛出去。
         """
-        attempts = 2
+        attempts = _MAX_RETRIES + 1
+        last_error: Optional[PersonalAgentError] = None
         for attempt in range(attempts):
-            last_error: Optional[PersonalAgentError] = None
+            last_error = None
             yielded = False
             try:
                 for event in self._stream_attempt(spec):
@@ -252,12 +294,17 @@ class PlatformLLMPort(LLMPort):
                     details={'error_code': 'STREAM_NETWORK'})
             # 只要已经往用户那边产出过正文，就不能重试：那会重复输出。
             if yielded or not _retryable(last_error):
+                last_error.details = {**(last_error.details or {}),
+                                      'attempt': attempt + 1}
                 raise last_error from None
             if attempt + 1 < attempts:
-                log.warning('personal_agent.stream.retry attempt=%s reason=%s',
-                            attempt + 1, str(last_error)[:160])
-                time.sleep(_RETRY_BACKOFF_SECONDS)
-        raise last_error  # 理论不可达（循环末轮必 raise）
+                wait = _backoff_seconds(attempt)
+                log.warning('personal_agent.stream.retry attempt=%s wait=%ss reason=%s',
+                            attempt + 1, wait, str(last_error)[:160])
+                time.sleep(wait)
+        # 所有尝试都失败：把总尝试次数带出来，消息 metadata 要能写明。
+        last_error.details = {**(last_error.details or {}), 'attempt': attempts}
+        raise last_error
 
     def _stream_attempt(self, spec: Dict[str, Any]):
         """单次请求：把上游 SSE 帧解析成事件。"""
