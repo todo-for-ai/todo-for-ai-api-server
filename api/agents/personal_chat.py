@@ -296,3 +296,20 @@ def personal_chat_digest():
         return ApiResponse.success(data, 'Digest pushed').to_response()
     except PersonalAgentError as e:
         return _error(e)
+
+
+# ── 用量与效果 ────────────────────────────────────────────────────
+
+@agents_bp.route('/personal/insights', methods=['GET'])
+@unified_auth_required
+def personal_agent_insights():
+    """助手到底干了多少活、坏在哪：会话/消息/失败率/tokens/工具/提醒。"""
+    try:
+        from .. import personal_agent_insights as insights
+        data = insights.summarize(
+            int(get_current_user().id),
+            window_days=request.args.get('window_days'),
+        )
+        return ApiResponse.success(data, 'Personal agent insights').to_response()
+    except PersonalAgentError as e:
+        return _error(e)
