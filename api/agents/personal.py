@@ -420,3 +420,80 @@ def cancel_personal_delegation(delegation_id: int):
                                    'Delegation cancelled').to_response()
     except host.PersonalAgentError as e:
         return _error(e)
+
+
+# ───────────────────────── 提醒 ────────────────────────────────────
+
+@agents_bp.route('/personal/reminders', methods=['GET'])
+@unified_auth_required
+def list_personal_reminders():
+    """列出提醒。顺带补发一次到点提醒，免得后台线程没开就永远不响。"""
+    from api import personal_agent_digest
+    from api.personal_agent_chat_host import list_reminders_for_user, reminder_to_dict
+
+    try:
+        fired = 0
+        try:
+            fired = personal_agent_digest.fire_due_reminders()
+        except Exception:  # noqa: BLE001 — 补发失败不影响列表
+            fired = 0
+        user = get_current_user()
+        include_fired = request.args.get('include_fired') in ('1', 'true', 'yes')
+        rows = list_reminders_for_user(
+            user, include_fired=include_fired,
+            limit=_query_int('limit', 50) or 50)
+        items = [reminder_to_dict(row) for row in rows]
+        return ApiResponse.success(
+            {'items': items, 'total': len(items), 'just_fired': fired},
+            'Reminders ready').to_response()
+    except host.PersonalAgentError as e:
+        return _error(e)
+
+
+@agents_bp.route('/personal/reminders', methods=['POST'])
+@unified_auth_required
+def create_personal_reminder():
+    """建提醒。``fire_at`` 按用户本机时间口径解释（不带偏移即本地时间）。"""
+    from api.personal_agent_chat_host import (
+        set_reminder_for_user, reminder_to_dict)
+
+    try:
+        payload = _body()
+        own = _unknown(payload, {'content', 'fire_at', 'repeat', 'task_id',
+                                 'conversation_id'})
+        if own is not None:
+            return own
+        task_id = _int_field(payload, 'task_id', required=False)
+        if task_id is False:
+            return ApiResponse.error('task_id 必须是整数', 400).to_response()
+        conversation_id = _int_field(payload, 'conversation_id', required=False)
+        if conversation_id is False:
+            return ApiResponse.error('conversation_id 必须是整数', 400).to_response()
+        row = set_reminder_for_user(
+            get_current_user(),
+            content=payload.get('content'),
+            fire_at=payload.get('fire_at'),
+            repeat=payload.get('repeat'),
+            task_id=task_id,
+            conversation_id=conversation_id,
+        )
+        _audit('personal_agent.reminder.created', row.id, fire_at=str(row.fire_at))
+        return ApiResponse.success(reminder_to_dict(row),
+                                   'Reminder created').to_response()
+    except host.PersonalAgentError as e:
+        return _error(e)
+
+
+@agents_bp.route('/personal/reminders/<int:reminder_id>/cancel', methods=['POST'])
+@unified_auth_required
+def cancel_personal_reminder(reminder_id: int):
+    from api.personal_agent_chat_host import (
+        cancel_reminder_for_user, reminder_to_dict)
+
+    try:
+        row = cancel_reminder_for_user(get_current_user(), reminder_id)
+        _audit('personal_agent.reminder.cancelled', row.id)
+        return ApiResponse.success(reminder_to_dict(row),
+                                   'Reminder cancelled').to_response()
+    except host.PersonalAgentError as e:
+        return _error(e)
