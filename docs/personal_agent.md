@@ -60,7 +60,8 @@ v0.1 的个人代理只有「协作骨架」（画像/记忆/私信/委托）。
 | DELETE | `/agents/personal/conversations/<id>` | 删除会话（连带消息） |
 | GET | `/agents/personal/conversations/<id>/messages` | 消息（`after_id` 增量） |
 | POST | `/agents/personal/chat` | 发言（先落库 → 调模型 → 回包） |
-| POST | `/agents/personal/chat/digest` | 主动推送收件箱摘要（同日去重） |
+| POST | `/agents/personal/chat/digest` | 手动要一份收件箱摘要（同日去重；响应带推送设置） |
+| GET | `/agents/personal/push` | 主动推送是否生效（设置 + 线程状态 + 上次推送时间） |
 | POST | `/agent/personal/chat` | agent 会话发言（工具关闭，避免递归动手） |
 
 ## 模型配置（两级）
@@ -89,12 +90,28 @@ v0.1 的个人代理只有「协作骨架」（画像/记忆/私信/委托）。
 工具循环最多 4 轮；每次调用的参数、结果、错误都写进助手消息的
 `tool_calls`（前端可折叠展示，运维可回溯）。
 
-## 主动推送（默认关闭）
+## 主动推送（默认开启、按用户可配）
 
-`PERSONAL_AGENT_DIGEST_INTERVAL=<秒>`（<=0 关闭）、`PERSONAL_AGENT_DIGEST_LIMIT`
-（单轮最多处理多少用户，默认 50）。**只适用于单进程部署**：多 worker 请改用
-外部 cron 打 `POST /agents/personal/chat/digest`，否则会重复推送。
-摘要内容没变时不会重复推（同日签名去重）。
+推送设置落在 `PersonalAgentProfile.settings`，用 `PUT /agents/personal`
+（`settings` 字段，契约层本来就接受）改：
+
+```json
+{"settings": {"push": {"enabled": true, "interval_minutes": 30}}}
+```
+
+- 缺省即开启、间隔 30 分钟；`enabled=false` 关掉该用户的主动推送；
+  `interval_minutes` 取值 1..1440，非法值请求直接 400（不落库）。
+- 线程每 `PERSONAL_AGENT_DIGEST_TICK`（默认 60）秒扫一遍，到点的用户才跑
+  digest；`GET /agents/personal/push` 看设置、线程状态与上次推送时间。
+- 摘要没变就不推（同签名去重）；进程重启后按库里最近一次 digest 的时间
+  接上节奏，不会一重启就补推一堆。
+- `push.enabled=false` 只是「别主动打扰」：手动
+  `POST /agents/personal/chat/digest`（响应带推送设置）仍然可用。
+- 运维急停：`PERSONAL_AGENT_DIGEST_ENABLED=0`；`PERSONAL_AGENT_DIGEST_INTERVAL`
+  （秒）作为用户没显式设间隔时的默认值，<=0 视为全局关闭（兼容旧部署口径）；
+  `PERSONAL_AGENT_DIGEST_LIMIT` 限制单轮处理人数（默认 50）。
+- 线程只接单进程部署（本仓库默认）；多 worker 时线程在各进程各起一份，但
+  digest 签名去重保证同摘要只落一次，仍是「不重复打扰」。
 
 ## 数据表
 
@@ -116,6 +133,8 @@ Dockerfile 都会把 `vendor/` 复制到 `/app/vendor`。升级流程：在
 python3 -m pytest tests/unit/api/test_personal_agent_api.py \
                  tests/unit/api/test_agent_personal_runtime_api.py \
                  tests/unit/api/test_personal_agent_chat_api.py -q --no-cov
+# 主动推送（开关/间隔/调度/去重）：23 条
+python3 -m pytest tests/unit/api/test_personal_agent_digest.py -q --no-cov
 # 独立包：57 条
 cd ../personal-agent-backend && PYTHONPATH=src python3 -m pytest -q
 ```

@@ -138,7 +138,10 @@ class PersonalAgentProfile(BaseModel):
         JSON, nullable=True,
         comment='委托策略（预留：允许来源/最大并发/工作时间约束等）',
     )
-    settings = Column(JSON, nullable=True, comment='其他个性化设置')
+    settings = Column(
+        JSON, nullable=True,
+        comment='个性化设置；push.enabled / push.interval_minutes 控制主动推送',
+    )
     is_enabled = Column(Boolean, default=True, nullable=False, comment='是否启用')
     provisioned_at = Column(DateTime, nullable=True, comment='自动创建时间')
 
@@ -146,10 +149,36 @@ class PersonalAgentProfile(BaseModel):
     agent = relationship('Agent', foreign_keys=[agent_id])
     default_project = relationship('Project', foreign_keys=[default_project_id])
 
+    # 主动推送缺省值（与 api/personal_agent_digest 保持一致：默认开启、30 分钟一次）
+    DEFAULT_PUSH_ENABLED = True
+    DEFAULT_PUSH_INTERVAL_MINUTES = 30
+
+    def push_settings(self):
+        """归一化后的推送设置（永远有值，调用方不用再判空）。"""
+        raw = self.settings if isinstance(self.settings, dict) else {}
+        block = raw.get('push') if isinstance(raw.get('push'), dict) else {}
+        enabled = block.get('enabled')
+        if enabled is None:
+            enabled = self.DEFAULT_PUSH_ENABLED
+        elif not isinstance(enabled, bool):
+            enabled = str(enabled).strip().lower() not in (
+                '0', 'false', 'no', 'off', 'disabled')
+        try:
+            minutes = float(block.get('interval_minutes')
+                            or self.DEFAULT_PUSH_INTERVAL_MINUTES)
+        except (TypeError, ValueError):
+            minutes = float(self.DEFAULT_PUSH_INTERVAL_MINUTES)
+        minutes = min(max(minutes, 1), 24 * 60)
+        if minutes == int(minutes):
+            minutes = int(minutes)
+        return {'enabled': bool(enabled), 'interval_minutes': minutes}
+
     def to_dict(self, include_agent=False, include_owner=False):
         data = super().to_dict()
         data['auto_accept_delegations'] = bool(self.auto_accept_delegations)
         data['is_enabled'] = bool(self.is_enabled)
+        data['settings'] = dict(self.settings) if self.settings else {}
+        data['push'] = self.push_settings()
         if include_agent and self.agent:
             data['agent'] = self.agent.to_dict(include_stats=True)
         if include_owner and self.user:

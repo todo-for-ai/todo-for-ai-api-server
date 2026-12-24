@@ -454,8 +454,9 @@ def _start_background_schedulers(flask_app):
     except Exception as _e:
         print(f'⚠️ Agent 定时触发调度器启动失败: {_e}')
 
-    # Personal Agent 主动推送（收件箱摘要 → 助手消息），默认关闭
-    # 开启方式：PERSONAL_AGENT_DIGEST_INTERVAL=<秒>（单进程部署生效）
+    # Personal Agent 主动推送（收件箱摘要 → 助手消息）：默认开启，
+    # 每个用户按 profile.settings.push 决定开关与间隔（PUT /agents/personal）；
+    # 运维可用 PERSONAL_AGENT_DIGEST_ENABLED=0 / PERSONAL_AGENT_DIGEST_INTERVAL 急停。
     try:
         from api.personal_agent_digest import start as start_pa_digest
         if start_pa_digest(flask_app):

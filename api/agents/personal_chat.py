@@ -284,15 +284,33 @@ def send_personal_chat_stream():
 @agents_bp.route('/personal/chat/digest', methods=['POST'])
 @unified_auth_required
 def personal_chat_digest():
+    """手动「现在给我摘要」。
+
+    与主动推送的区别：这是用户自己点出来的，``push.enabled=false`` 不影响它
+    （关推送是「别主动打扰我」，不是「不许我要」）。响应里带上推送设置，
+    前端可以据此提示「定时推送已关闭」。
+    """
     try:
         payload = _body()
         _unknown(payload, {'force'})
-        reply = _svc().run_digest(get_current_user(), force=payload.get('force') is True)
+        user = get_current_user()
+        reply = _svc().run_digest(user, force=payload.get('force') is True)
+        from api import personal_agent_digest as digest_mod
+        from api import personal_agent_host as pa_host
+        _, profile = pa_host.get_service()._owner_profile(
+            pa_host.caller_from_user(user), provision=True)
+        push = digest_mod.push_settings(profile)
+        push_view = {
+            'enabled': bool(push['enabled']),
+            'interval_minutes': push['interval_minutes'],
+            'scheduler_running': digest_mod.is_running(),
+        }
         if reply is None:
-            return ApiResponse.success({'pushed': False},
+            return ApiResponse.success({'pushed': False, 'push': push_view},
                                        'Nothing to report').to_response()
         data = reply.to_dict()
         data['pushed'] = True
+        data['push'] = push_view
         return ApiResponse.success(data, 'Digest pushed').to_response()
     except PersonalAgentError as e:
         return _error(e)
