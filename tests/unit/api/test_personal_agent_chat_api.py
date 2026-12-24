@@ -419,6 +419,104 @@ def test_stream_error_text_shapes():
     assert _stream_error_text({'message': 'just text'}) == 'just text'
 
 
+def _stream_port_with_responses(db_session, monkeypatch, responses):
+    """造一个按顺序返回给定 SSE 正文的假网关。"""
+    from api.personal_agent_chat_host import PlatformLLMPort
+    user, _, _ = _make_model_ready(db_session)
+    port = PlatformLLMPort(user.id)
+
+    def _post(*args, **kwargs):
+        body, status = responses.pop(0)
+
+        class _Raw:
+            @staticmethod
+            def stream(_size, decode_content=True):
+                yield body
+
+        class _Resp:
+            status_code = status
+            text = body.decode('utf-8', 'replace')
+            raw = _Raw()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+        return _Resp()
+
+    monkeypatch.setattr('requests.post', _post)
+    monkeypatch.setattr(port, '_stream_request',
+                        lambda request: {'url': 'http://llm.invalid/v1/chat/completions',
+                                         'payload': {}, 'api_key': 'k', 'model': 'm'})
+    # 重试退避在测试里不值得真等
+    monkeypatch.setattr('api.personal_agent_chat_host._RETRY_BACKOFF_SECONDS', 0)
+    return port
+
+
+def test_rate_limited_stream_retries_once_then_succeeds(client, db_session, monkeypatch):
+    """网关限流（200 + event:error）应该自动重试一次，而不是直接让用户失败。"""
+    from personal_agent.contracts_chat import LLMRequest
+    responses = [
+        (b'event: error\ndata: {"error":{"code":"gateway_concurrency_limit",'
+         b'"message":"Concurrency limit exceeded for account"}}\n\n', 200),
+        (('data: {"choices":[{"index":0,"delta":{"content":"你好"}}]}\n\n'
+          'data: [DONE]\n\n').encode('utf-8'), 200),
+    ]
+    port = _stream_port_with_responses(db_session, monkeypatch, responses)
+    events = list(port.stream(LLMRequest(messages=[{'role': 'user', 'content': 'hi'}])))
+    assert ('text_delta', '你好') in events
+    assert responses == []
+
+
+def test_http_429_stream_retries_once(client, db_session, monkeypatch):
+    """429 同理：HTTP 层就重试，别把限流当成用户的问题。"""
+    from personal_agent.contracts_chat import LLMRequest
+    responses = [
+        (b'{"error":{"message":"rate limited"}}', 429),
+        (b'data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}\n\n'
+         b'data: [DONE]\n\n', 200),
+    ]
+    port = _stream_port_with_responses(db_session, monkeypatch, responses)
+    events = list(port.stream(LLMRequest(messages=[{'role': 'user', 'content': 'hi'}])))
+    assert ('text_delta', 'ok') in events
+
+
+def test_auth_error_is_not_retried(client, db_session, monkeypatch):
+    """鉴权失败重试没有意义：不能把一次 401 拖成两次。"""
+    from api import personal_agent_chat_host as host
+    from personal_agent.contracts_chat import LLMRequest
+    responses = [(b'{"error":"invalid api key"}', 401),
+                 (b'data: [DONE]\n\n', 200)]
+    port = _stream_port_with_responses(db_session, monkeypatch, responses)
+    try:
+        list(port.stream(LLMRequest(messages=[{'role': 'user', 'content': 'hi'}])))
+        assert False, 'expected auth error'
+    except host.PersonalAgentError:
+        pass
+    assert len(responses) == 1, '401 不该被重试消耗第二次请求'
+
+
+def test_no_retry_after_text_was_emitted(client, db_session, monkeypatch):
+    """已经吐出正文后中断不能重试：重试会把同一段话重复给用户。"""
+    from api import personal_agent_chat_host as host
+    from personal_agent.contracts_chat import LLMRequest
+    responses = [
+        ('data: {"choices":[{"index":0,"delta":{"content":"前半句"}}]}\n\n'
+         'event: error\ndata: {"error":{"code":"gateway_concurrency_limit"}}\n\n'
+         ).encode('utf-8'),
+        ('data: {"choices":[{"index":0,"delta":{"content":"重试了"}}]}\n\n').encode('utf-8'),
+    ]
+    responses = [(responses[0], 200), (responses[1], 200)]
+    port = _stream_port_with_responses(db_session, monkeypatch, responses)
+    got = []
+    with pytest.raises(host.PersonalAgentError):
+        for ev in port.stream(LLMRequest(messages=[{'role': 'user', 'content': 'hi'}])):
+            got.append(ev)
+    assert ('text_delta', '前半句') in got
+    assert len(responses) == 1, '已输出正文后不应再发第二次请求'
+
+
 def test_stream_budget_guard(tmp_path, db_session):
     """预算超限时流式端口直接拒绝（而不是先烧钱）。"""
     from api.personal_agent_chat_host import PlatformLLMPort
