@@ -43,6 +43,26 @@ import models as _models
 log = logging.getLogger(__name__)
 
 
+def _stream_error_text(parsed) -> str:
+    """把上游 ``event: error`` 的帧正文压成一句用户能读懂的话。
+
+    网关的形态不统一：Sub2API 给 ``{"error": {"code","message"}}``，
+    也有只给 ``{"error": "..."}`` 或顶层 ``{"message": ...}`` 的。这里
+    尽量保住 code（限流 vs 鉴权要能区分），不把整段 JSON 甩给用户。
+    """
+    err = parsed.get('error') if isinstance(parsed, dict) else None
+    if isinstance(err, str) and err.strip():
+        return err.strip()[:300]
+    if isinstance(err, dict):
+        code = str(err.get('code') or '').strip()
+        message = str(err.get('message') or err.get('type') or '').strip()
+        if code and message:
+            return f'{code}: {message}'[:300]
+        return (code or message or '上游返回错误')[:300]
+    message = str((parsed or {}).get('message') or '').strip()
+    return (message or '上游返回错误')[:300]
+
+
 # ---------------------------------------------------------------------------
 # 时区：提醒的 fire_at 由用户按本机时间说，库里存 UTC
 # ---------------------------------------------------------------------------
@@ -186,6 +206,10 @@ class PlatformLLMPort(LLMPort):
                     ErrorCode.UNAVAILABLE)
             pending = b''
             data_lines: List[str] = []
+            # 上游（网关/NLB）会用 `event: error` 包一层错误体，形状是
+            # ``event: error`` + ``data: {"error": {...}}``。只认 data 行会把
+            # 它当无关帧丢掉，结果 200 + 空正文，用户看到「done 但没内容」。
+            event_name = ''
             for chunk in resp.raw.stream(8192, decode_content=True):
                 if not chunk:
                     continue
@@ -195,15 +219,23 @@ class PlatformLLMPort(LLMPort):
                     line = raw_line.decode('utf-8', errors='replace').rstrip('\r')
                     if not line:
                         if not data_lines:
+                            event_name = ''
                             continue
                         data = '\n'.join(data_lines)
-                        data_lines = []
+                        name, data_lines = event_name, []
+                        event_name = ''
                         if data == '[DONE]':
                             return
                         try:
                             parsed = _json.loads(data)
                         except _json.JSONDecodeError:
                             continue
+                        if name == 'error' or parsed.get('error'):
+                            raise PersonalAgentError(
+                                _stream_error_text(parsed),
+                                ErrorCode.UNAVAILABLE,
+                                details={'error_code': 'STREAM_ERROR',
+                                         'event': name or 'error'})
                         if parsed.get('usage'):
                             yield ('usage', parsed['usage'])
                         choice = (parsed.get('choices') or [{}])[0] or {}
@@ -214,6 +246,11 @@ class PlatformLLMPort(LLMPort):
                             yield ('text_delta', delta['content'])
                         for tc in delta.get('tool_calls') or ():
                             yield ('tool_call_delta', tc)
+                        continue
+                    if line.startswith(':'):
+                        continue  # SSE 注释/心跳
+                    if line.startswith('event:'):
+                        event_name = line[6:].strip()
                         continue
                     if line.startswith('data:'):
                         data_lines.append(line[5:].lstrip(' '))

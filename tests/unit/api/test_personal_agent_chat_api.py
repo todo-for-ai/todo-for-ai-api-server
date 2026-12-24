@@ -360,6 +360,65 @@ def test_stream_endpoint_emits_events(client, db_session, monkeypatch):
     assert ''.join(deltas) == '你没有任务。'
 
 
+def test_stream_error_frame_becomes_failed_message(client, db_session, monkeypatch):
+    """上游 `event: error` 帧不能让对话静默结束（此前 status=done 且正文为空）。
+
+    复现的是网关限流：Sub2API 回 200，随后发 ``event: error`` +
+    ``{"error": {"code": "gateway_concurrency_limit", ...}}``。
+    """
+    from api import personal_agent_chat_host as host
+    from personal_agent.contracts_chat import LLMRequest
+
+    monkeypatch.setenv('PERSONAL_AGENT_LLM_BASE_URL', 'http://llm.invalid/v1')
+    monkeypatch.setenv('PERSONAL_AGENT_LLM_API_KEY', 'k')
+    monkeypatch.setenv('PERSONAL_AGENT_LLM_MODEL', 'm')
+    user, _, _ = _make_model_ready(db_session)
+
+    # 直接驱动帧解析：伪造一个 200 响应，正文是网关的错误帧。
+    class _Raw:
+        @staticmethod
+        def stream(_size, decode_content=True):
+            yield (b':\n\n:\n\nevent: error\n'
+                   b'data: {"error": {"code": "gateway_concurrency_limit", '
+                   b'"message": "Concurrency limit exceeded for account"}}\n\n')
+
+    class _Resp:
+        status_code = 200
+        text = ''
+        raw = _Raw()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def _post(*args, **kwargs):
+        return _Resp()
+
+    monkeypatch.setattr('requests.post', _post)
+    from api.personal_agent_chat_host import PlatformLLMPort
+    port = PlatformLLMPort(user.id)
+    monkeypatch.setattr(port, '_stream_request',
+                        lambda request: {'url': 'http://llm.invalid/v1/chat/completions',
+                                         'payload': {}, 'api_key': 'k', 'model': 'm'})
+    try:
+        list(port.stream(LLMRequest(messages=[{'role': 'user', 'content': 'hi'}])))
+        assert False, 'expected the error frame to raise'
+    except host.PersonalAgentError as exc:
+        assert 'gateway_concurrency_limit' in str(exc)
+        assert exc.details.get('error_code') == 'STREAM_ERROR'
+
+
+def test_stream_error_text_shapes():
+    """网关错误体形态不统一：常见三种都要能压成一句人话。"""
+    from api.personal_agent_chat_host import _stream_error_text
+    assert _stream_error_text({'error': {'code': 'rate_limit',
+                                          'message': 'slow down'}}) == 'rate_limit: slow down'
+    assert _stream_error_text({'error': 'boom'}) == 'boom'
+    assert _stream_error_text({'message': 'just text'}) == 'just text'
+
+
 def test_stream_budget_guard(tmp_path, db_session):
     """预算超限时流式端口直接拒绝（而不是先烧钱）。"""
     from api.personal_agent_chat_host import PlatformLLMPort
