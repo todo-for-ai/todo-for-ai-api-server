@@ -1095,3 +1095,130 @@ def test_failed_message_metadata_carries_attempt(client, db_session, monkeypatch
     meta = resp.get_json()["data"]["assistant_message"]["metadata"]
     assert meta.get("attempt") == 4
     assert meta.get("error_code") == "STREAM_HTTP"
+
+
+# ── 任务闭环：完成 / 逾期 / 搜索 ────────────────────────────────
+
+def _make_task(db_session, user, project, title, *, due=None, status='todo',
+               content=''):
+    from models import Task, TaskStatus
+    task = Task.create(
+        project_id=project.id, owner_id=user.id, title=title, content=content or '',
+        status=TaskStatus(status), priority=None, revision=1,
+        is_ai_task=False, creator_id=user.id, created_by=user.email,
+    )
+    if due is not None:
+        task.due_date = due
+    db_session.commit()
+    return task
+
+
+def _task_tools(db_session, user):
+    from api import personal_agent_chat_host as host
+    _, profile = host.service_for(user)._profile()
+    return host.PlatformToolHost(user, profile)
+
+
+def test_specs_expose_task_closure_tools():
+    from api.personal_agent_chat_host import _TASK_TOOLS
+    names = {spec.name for spec in _TASK_TOOLS}
+    assert {'complete_task', 'list_overdue_tasks', 'search_tasks'} <= names
+    for spec in _TASK_TOOLS:
+        if spec.name in ('complete_task', 'search_tasks'):
+            assert spec.parameters.get('required')
+
+
+def test_complete_task_marks_done_with_rate_and_time(client, db_session):
+    from models import Task
+    user, org, project = user_org_project(db_session)
+    task = _make_task(db_session, user, project, '写发布说明')
+    tools = _task_tools(db_session, user)
+    out = tools.run('complete_task', {'task_id': task.id, 'note': '已合并并发布'})
+    assert '已完成任务' in out
+
+    db_session.expire_all()
+    row = Task.query.filter_by(id=task.id).one()
+    assert row.status.value == 'done'
+    assert int(row.completion_rate or 0) == 100
+    assert row.completed_at is not None
+    assert '已合并并发布' in (row.content or '')
+    # 再完成一次不该报错，也不该重复追加说明
+    again = tools.run('complete_task', {'task_id': task.id, 'note': '重复'})
+    assert '之前就已经完成' in again
+    db_session.expire_all()
+    row = Task.query.filter_by(id=task.id).one()
+    assert (row.content or '').count('【完成于') == 1
+
+
+def test_complete_task_rejects_other_users_task(client, db_session):
+    from personal_agent.contracts import PersonalAgentError
+    user, org, project = user_org_project(db_session)
+    other = _make_user(db_session)
+    _make_org(db_session, other)
+    victim = _make_task(db_session, other, project, '别人的任务')
+    tools = _task_tools(db_session, user)
+    with pytest.raises(PersonalAgentError):
+        tools.run('complete_task', {'task_id': victim.id})
+    db_session.refresh(victim)
+    assert victim.status.value != 'done'
+
+
+def test_list_my_tasks_orders_by_due_date_first(client, db_session):
+    user, org, project = user_org_project(db_session)
+    soon = _make_task(db_session, user, project, '今天要交',
+                      due=datetime.utcnow() + timedelta(hours=3))
+    later = _make_task(db_session, user, project, '下周再说',
+                       due=datetime.utcnow() + timedelta(days=7))
+    none_due = _make_task(db_session, user, project, '没期限')
+    out = _task_tools(db_session, user).run('list_my_tasks', {'limit': 5})
+    idx_soon = out.index('今天要交')
+    idx_later = out.index('下周再说')
+    idx_none = out.index('没期限')
+    assert idx_soon < idx_later < idx_none, out
+
+
+def test_list_overdue_tasks_only_returns_late_open_tasks(client, db_session):
+    user, org, project = user_org_project(db_session)
+    late = _make_task(db_session, user, project, '拖了三天的报告',
+                      due=datetime.utcnow() - timedelta(days=3))
+    late_done = _make_task(db_session, user, project, '已经补交的报告',
+                           due=datetime.utcnow() - timedelta(days=2),
+                           status='done')
+    _make_task(db_session, user, project, '还早',
+               due=datetime.utcnow() + timedelta(days=2))
+    out = _task_tools(db_session, user).run('list_overdue_tasks', {})
+    assert '拖了三天的报告' in out and '逾期 3 天' in out
+    assert '已经补交的报告' not in out
+    assert '还早' not in out
+
+
+def test_list_overdue_tasks_empty_message(client, db_session):
+    user, org, project = user_org_project(db_session)
+    out = _task_tools(db_session, user).run('list_overdue_tasks', {})
+    assert '没有已逾期' in out
+
+
+def test_search_tasks_matches_title_and_content(client, db_session):
+    from personal_agent.contracts import PersonalAgentError
+    user, org, project = user_org_project(db_session)
+    hit_title = _make_task(db_session, user, project, '重构登录页')
+    hit_body = _make_task(db_session, user, project, '杂项', content='顺手修一下登录页的文案')
+    _make_task(db_session, user, project, '完全无关')
+    out = _task_tools(db_session, user).run('search_tasks', {'keyword': '登录页'})
+    assert f'#{hit_title.id}' in out and f'#{hit_body.id}' in out
+    assert '完全无关' not in out
+    miss = _task_tools(db_session, user).run('search_tasks', {'keyword': '不存在的词'})
+    assert '没找到' in miss
+    with pytest.raises(PersonalAgentError):
+        _task_tools(db_session, user).run('search_tasks', {})
+
+
+def test_search_tasks_is_per_user(client, db_session):
+    user, org, project = user_org_project(db_session)
+    other = _make_user(db_session)
+    other_org = _make_org(db_session, other)
+    other_project = _make_project(db_session, other, other_org)
+    mine = _make_task(db_session, user, project, '秘密关键词 计划')
+    theirs = _make_task(db_session, other, other_project, '秘密关键词 计划')
+    out = _task_tools(db_session, user).run('search_tasks', {'keyword': '秘密关键词'})
+    assert f'#{mine.id}' in out and f'#{theirs.id}' not in out
