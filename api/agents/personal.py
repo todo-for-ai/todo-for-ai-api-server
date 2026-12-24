@@ -103,6 +103,7 @@ def get_my_personal_agent():
         data = identity.to_dict()
         data['created'] = created
         data.update(_svc().profile_extras(_caller()) or {})
+        data['push'] = _push_view(_caller())
         return ApiResponse.success(data, 'Personal Agent ready').to_response()
     except host.PersonalAgentError as e:
         return _error(e)
@@ -116,9 +117,51 @@ def update_my_personal_agent():
         own = _unknown(payload, set(_svc().update_profile_fields()))
         if own is not None:
             return own
-        data = _svc().update_profile(_caller(), payload).to_dict()
+        if 'settings' in payload:
+            from api.personal_agent_digest import normalize_push_settings
+            cleaned, err = normalize_push_settings(payload.get('settings'))
+            if err:
+                return ApiResponse.error(err, 400).to_response()
+            payload = dict(payload)
+            payload['settings'] = cleaned
+        identity = _svc().update_profile(_caller(), payload)
+        data = identity.to_dict()
         data.update(_svc().profile_extras(_caller()) or {})
+        data['push'] = _push_view(_caller())
+        _audit('personal_agent.profile.updated', identity.profile_id,
+               fields=sorted(payload))
         return ApiResponse.success(data, 'Personal Agent updated').to_response()
+    except host.PersonalAgentError as e:
+        return _error(e)
+
+
+def _push_view(caller) -> dict:
+    """当前用户主动推送的生效视图：设置值 + 线程是否在跑 + 上次推送时间。"""
+    from api import personal_agent_digest as digest
+    from api import personal_agent_host as pa_host
+    _, profile = pa_host.get_service()._owner_profile(caller, provision=True)
+    settings = digest.push_settings(profile)
+    in_process = digest.is_running()
+    result = {
+        'enabled': bool(settings['enabled']),
+        'interval_minutes': settings['interval_minutes'],
+        # 线程没起（多 worker / 运维关停）时不代表用户设置被忽略：
+        # 手动 POST /agents/personal/chat/digest 与 GET /reminders 仍会补发
+        'scheduler_running': in_process,
+        'effective': bool(settings['enabled']) and in_process,
+    }
+    last = digest.last_push_at(profile)
+    result['last_push_at'] = last.isoformat() if last else None
+    return result
+
+
+@agents_bp.route('/personal/push', methods=['GET'])
+@unified_auth_required
+def get_personal_agent_push():
+    """查看主动推送是否生效（设置、线程状态、上次推送时间）。"""
+    try:
+        return ApiResponse.success(_push_view(_caller()),
+                                   'Personal Agent push settings').to_response()
     except host.PersonalAgentError as e:
         return _error(e)
 
@@ -208,6 +251,74 @@ def add_personal_memory():
             {'memory': memory.to_dict(), 'created': created},
             'Memory remembered', code=201 if created else 200,
         ).to_response()
+    except host.PersonalAgentError as e:
+        return _error(e)
+
+
+@agents_bp.route('/personal/memories/<int:memory_id>', methods=['PATCH'])
+@unified_auth_required
+def edit_personal_memory(memory_id: int):
+    """人工纠正一条记忆：只改传进来的字段，成功后标记 human_edited。
+
+    - 未知字段直接 400（避免把 ``human_edited`` 之类的标记由客户端伪造）；
+    - 记忆不存在/不属于本人 → 404（不泄漏存在性）；
+    - 标题/正文被改成空串 → 400（要删就用 DELETE 遗忘）。
+    """
+    try:
+        payload = _body()
+        own = _unknown(payload, {'title', 'content', 'kind', 'confidence'})
+        if own is not None:
+            return own
+        fields = {}
+        for key in ('title', 'content'):
+            if key in payload:
+                value = payload[key]
+                if not isinstance(value, str) or not value.strip():
+                    return ApiResponse.error(
+                        f'{key} cannot be empty', 400,
+                        error_details={'code': 'MEMORY_FIELD_EMPTY'},
+                    ).to_response()
+                fields[key] = value.strip()
+        if 'kind' in payload:
+            value = payload['kind']
+            if not isinstance(value, str) or not value.strip():
+                return ApiResponse.error(
+                    'kind cannot be empty', 400,
+                    error_details={'code': 'MEMORY_FIELD_EMPTY'},
+                ).to_response()
+            fields['kind'] = value.strip()
+        if 'confidence' in payload:
+            raw = payload['confidence']
+            if isinstance(raw, bool):
+                return ApiResponse.error(
+                    'confidence must be an integer', 400,
+                    error_details={'code': 'MEMORY_CONFIDENCE_INVALID'},
+                ).to_response()
+            try:
+                confidence = int(raw)
+            except (TypeError, ValueError):
+                return ApiResponse.error(
+                    'confidence must be an integer', 400,
+                    error_details={'code': 'MEMORY_CONFIDENCE_INVALID'},
+                ).to_response()
+            if not 0 <= confidence <= 100:
+                return ApiResponse.error(
+                    'confidence must be within 0..100', 400,
+                    error_details={'code': 'MEMORY_CONFIDENCE_INVALID'},
+                ).to_response()
+            fields['confidence'] = confidence
+        if not fields:
+            return ApiResponse.error(
+                'nothing to update: title/content/kind/confidence are all missing',
+                400, error_details={'code': 'MEMORY_NO_FIELDS'},
+            ).to_response()
+        item = _svc().edit_memory(_caller(), memory_id, **fields)
+        if item is None:
+            return ApiResponse.not_found('memory not found').to_response()
+        _audit('personal_agent.memory.edited', memory_id,
+               fields=sorted(fields))
+        return ApiResponse.success({'memory': item.to_dict()},
+                                   'Memory updated').to_response()
     except host.PersonalAgentError as e:
         return _error(e)
 
