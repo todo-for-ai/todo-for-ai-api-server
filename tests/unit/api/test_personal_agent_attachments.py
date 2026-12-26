@@ -292,12 +292,15 @@ def test_extract_text_handles_binary_and_limits(tmp_path):
     assert _extract_text(str(tmp_path / "missing.pdf"), 'pdf') == ''
 
 
-def test_prune_keeps_newest_under_limit(client, db_session, upload_root):
+def test_prune_keeps_newest_under_limit(client, db_session, upload_root,
+                                        monkeypatch):
     from api import personal_agent_attachments as att
     from models import PersonalAgentAttachment
     user = _make_user(db_session)
     _make_org(db_session, user)
-    att.MAX_PER_USER = 3
+    # 用 monkeypatch 而不是直接赋值：模块级常量泄漏到后续用例会把别人的
+    # 附件也顺手删掉（全量跑时才暴露的单测相互污染）。
+    monkeypatch.setattr(att, 'MAX_PER_USER', 3)
     ids = []
     for i in range(5):
         resp = _upload(client, user, f"n{i}.md", f"第 {i} 份".encode())
