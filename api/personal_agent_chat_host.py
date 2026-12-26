@@ -83,8 +83,8 @@ _RETRYABLE_MESSAGE_HINTS = ('api returned 500', 'api returned 502',
 # 上游「不接受图片」的迹象：模型不支持 vision（400 报 image_url / image parts
 # not supported），或网关直接拒绝多模态请求体。命中这些就剥图重发，而不是
 # 把这个 4xx 当成限流去重试（重试同样的图只会再被拒一遍）。
-_IMAGE_REJECTED_HINTS = ('image_url', 'image url', 'image input', 'image input',
-                         'vision', 'multimodal', 'multi-modal', 'image is not',
+_IMAGE_REJECTED_HINTS = ('image_url', 'image url', 'image input', 'vision',
+                         'multimodal', 'multi-modal', 'image is not',
                          'image not supported', 'unsupported image',
                          "images are not supported", 'invalid content type',
                          'content type image')
@@ -150,6 +150,24 @@ def _strip_image_parts(messages) -> Optional[List[Dict[str, Any]]]:
         out.append({**m, 'content': text})
     return out if changed else None
 
+
+def _llm_result_from(result: Dict[str, Any], *,
+                     metadata: Optional[Dict[str, Any]] = None) -> LLMResult:
+    """把 ``services.ai`` 的 call() 结果折成契约层的 ``LLMResult``。
+
+    ``complete()`` 与多模态降级重发都要做同一件事，抽出来避免两处字段漂移
+    （新增字段时漏改一处会让降级结果与正常结果形状不一致）。
+    """
+    usage = result.get('usage') or {}
+    return LLMResult(
+        text=result.get('data') or '',
+        tool_calls=_tool_calls_from_openai(result.get('tool_calls')),
+        model=result.get('model'),
+        tokens_in=usage.get('prompt_tokens'),
+        tokens_out=usage.get('completion_tokens'),
+        finish_reason='tool_calls' if result.get('tool_calls') else 'stop',
+        metadata=dict(metadata or {}),
+    )
 
 
 def _result_retryable(result: Dict[str, Any]) -> bool:
@@ -301,15 +319,7 @@ class PlatformLLMPort(LLMPort):
                          'attempt': attempt_no,
                          'retryable': _result_retryable(result)},
             )
-        return LLMResult(
-            text=result.get('data') or '',
-            tool_calls=_tool_calls_from_openai(result.get('tool_calls')),
-            model=result.get('model'),
-            tokens_in=(result.get('usage') or {}).get('prompt_tokens'),
-            tokens_out=(result.get('usage') or {}).get('completion_tokens'),
-            finish_reason='tool_calls' if result.get('tool_calls') else 'stop',
-            metadata=dict(self.last_multimodal_fallback),
-        )
+        return _llm_result_from(result, metadata=self.last_multimodal_fallback)
 
     # ── 多模态降级 ──────────────────────────────────────────
     def _fallback_without_images(self, call_kwargs: Dict[str, Any],
@@ -336,15 +346,7 @@ class PlatformLLMPort(LLMPort):
             # 降级仍然失败：回到常规重试/错误路径，由外层决定怎么报。
             self.last_multimodal_fallback = {}
             return None
-        return LLMResult(
-            text=result.get('data') or '',
-            tool_calls=_tool_calls_from_openai(result.get('tool_calls')),
-            model=result.get('model'),
-            tokens_in=(result.get('usage') or {}).get('prompt_tokens'),
-            tokens_out=(result.get('usage') or {}).get('completion_tokens'),
-            finish_reason='tool_calls' if result.get('tool_calls') else 'stop',
-            metadata=dict(self.last_multimodal_fallback),
-        )
+        return _llm_result_from(result, metadata=self.last_multimodal_fallback)
 
     # ── 流式 ────────────────────────────────────────────────
     def _stream_request(self, request: LLMRequest) -> Dict[str, Any]:
@@ -491,6 +493,19 @@ class PlatformLLMPort(LLMPort):
                     if line.startswith('data:'):
                         data_lines.append(line[5:].lstrip(' '))
 
+    def _relay_frames(self, spec: Dict[str, Any], collected_usage: Dict[str, Any]):
+        """透传上游事件，顺带把 usage 累加进 ``collected_usage``。
+
+        正常路径与多模态降级重放共用一个实现：两处各写一份 for 循环时，
+        新增事件类型（如 reasoning）容易只改一处，导致降级后用量漏记。
+        """
+        for event in self._stream_frames(spec):
+            if event[0] == 'usage':
+                usage = event[1] or {}
+                for k in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
+                    collected_usage[k] = collected_usage.get(k, 0) + int(usage.get(k) or 0)
+            yield event
+
     def stream(self, request: LLMRequest):
         """增量产出事件（形状见契约 ``StreamingLLMPort``）。
 
@@ -535,16 +550,10 @@ class PlatformLLMPort(LLMPort):
         error_text: Optional[str] = None
         try:
             yield ('meta', {'model': spec['model']})
-            events = self._stream_frames(spec)
             produced_before_error = False
             try:
-                for event in events:
-                    if event[0] == 'usage':
-                        usage = event[1] or {}
-                        for k in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
-                            collected_usage[k] = collected_usage.get(k, 0) + int(usage.get(k) or 0)
+                for event in self._relay_frames(spec, collected_usage):
                     produced_before_error = True
-                    # usage 继续透传：包内工具循环要用它填消息的 token 字段
                     yield event
             except PersonalAgentError as exc:
                 if (not fallback_applied and not produced_before_error
@@ -562,13 +571,7 @@ class PlatformLLMPort(LLMPort):
                                                     'messages': text_messages}}
                         # 降级事实要到达外层：工具循环读 meta 帧落进消息 metadata
                         yield ('meta', dict(self.last_multimodal_fallback))
-                        for event in self._stream_frames(spec):
-                            if event[0] == 'usage':
-                                usage = event[1] or {}
-                                for k in ('prompt_tokens', 'completion_tokens',
-                                          'total_tokens'):
-                                    collected_usage[k] = (collected_usage.get(k, 0)
-                                                          + int(usage.get(k) or 0))
+                        for event in self._relay_frames(spec, collected_usage):
                             yield event
                         return
                 raise
