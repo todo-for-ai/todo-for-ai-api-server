@@ -166,6 +166,28 @@ def get_personal_agent_push():
         return _error(e)
 
 
+@agents_bp.route('/personal/push/history', methods=['GET'])
+@unified_auth_required
+def get_personal_agent_push_history():
+    """最近 N 条主动推送（digest 日报 / 到点提醒），只看得到自己的。
+
+    ``?limit=20``（1..100）；返回 ``{items, total, unread, push}``——``push``
+    与 GET /personal/push 同形状，前端拉一次就能同时渲染状态条与历史。
+    """
+    try:
+        from api import personal_agent_digest as digest
+        # 0 / 负数是合法输入但没意义：交给 push_history 收敛到 1..100
+        limit = _query_int('limit', 20)
+        caller = _caller()
+        from api import personal_agent_host as pa_host
+        _, profile = pa_host.get_service()._owner_profile(caller, provision=True)
+        data = digest.push_history(int(profile.user_id), limit=limit)
+        data['push'] = _push_view(caller)
+        return ApiResponse.success(data, 'Personal Agent push history').to_response()
+    except host.PersonalAgentError as e:
+        return _error(e)
+
+
 @agents_bp.route('/personal/context', methods=['GET'])
 @unified_auth_required
 def get_personal_agent_context():
