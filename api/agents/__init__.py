@@ -61,6 +61,10 @@ from . import working_schedule  # noqa: E402
 from . import personal  # noqa: E402
 from . import personal_chat  # noqa: E402
 
+# 个人代理附件（上传/下载）：文件在 api/ 下（与 personal_agent_* 同族），
+# 这里放在最后导入，确保 agents_bp 与 _shared 已就绪。
+from .. import personal_agent_attachments  # noqa: E402,F401
+
 # ── Re-exports for backward compatibility ──
 from ._shared import flush_sse_notifications  # noqa: E402
 from .maintenance import _run_orchestration  # noqa: E402

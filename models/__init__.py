@@ -169,6 +169,7 @@ from .personal_agent import (
     PersonalAgentConversation,
     PersonalAgentChatMessage,
     PersonalAgentReminder,
+    PersonalAgentAttachment,
     DelegationStatus,
 )
 from .project_member import ProjectRole  # noqa: F401  (兼容别名，见 project_member.py)
@@ -328,6 +329,7 @@ __all__ = [
     'PersonalAgentConversation',
     'PersonalAgentChatMessage',
     'PersonalAgentReminder',
+    'PersonalAgentAttachment',
     'ClientSession',
     'ClientSessionEvent',
     'ClientSessionCommand',
