@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import uuid
 from datetime import datetime
@@ -374,7 +375,38 @@ def resolve_ref_for_chat(user_id: int, raw) -> Optional[Dict[str, Any]]:
         return None
     out = dict(attachment_view(row)['attachment_ref'])
     out['title'] = row.original_name
+    if out.get('type') == 'image':
+        uri = _image_data_uri(row)
+        if uri:
+            out['image_url'] = uri
     return out
+
+
+def _image_data_uri(row) -> Optional[str]:
+    """把图片读成 data URI（>2MB 或不认识的 MIME 返回 None，不报错）。
+
+    上限与契约层 ``image_segments`` 的 ``_IMAGE_MAX_BYTES`` 一致：超过就编码
+    出来也必然被拒，白读 10MB 进内存；不编码但保留 ``size``，契约层据此说
+    「太大」而不是「宿主没给数据」。
+    """
+    limit = 2 * 1024 * 1024
+    try:
+        if int(row.size or 0) > limit:
+            return None
+    except (TypeError, ValueError):
+        pass
+    mime = (row.mime or '').split(';')[0].strip().lower()
+    if not mime.startswith('image/'):
+        return None
+    path = _abs_paths(row)
+    try:
+        with open(path, 'rb') as fh:
+            raw = fh.read(limit + 1)
+    except OSError:
+        return None
+    if not raw or len(raw) > limit:
+        return None
+    return f'data:{mime};base64,{base64.b64encode(raw).decode("ascii")}'
 
 
 __all__ = ['attachment_view', 'resolve_ref_for_chat', 'MAX_ATTACHMENT_BYTES',

@@ -80,6 +80,77 @@ _RETRYABLE_MESSAGE_HINTS = ('api returned 500', 'api returned 502',
                             'api returned 503', 'api returned 504',
                             'rate limit', 'timeout')
 
+# 上游「不接受图片」的迹象：模型不支持 vision（400 报 image_url / image parts
+# not supported），或网关直接拒绝多模态请求体。命中这些就剥图重发，而不是
+# 把这个 4xx 当成限流去重试（重试同样的图只会再被拒一遍）。
+_IMAGE_REJECTED_HINTS = ('image_url', 'image url', 'image input', 'image input',
+                         'vision', 'multimodal', 'multi-modal', 'image is not',
+                         'image not supported', 'unsupported image',
+                         "images are not supported", 'invalid content type',
+                         'content type image')
+
+
+def _looks_like_image_rejected(result: Dict[str, Any]) -> bool:
+    """失败结果是不是「图片不被支持」（可剥图降级），而不是限流/鉴权。"""
+    try:
+        code = int(result.get('error_code'))
+    except (TypeError, ValueError):
+        code = None
+    # 限流/鉴权/额度不是图片的问题：剥图重发没有意义
+    if code in _RETRYABLE_AI_CODES or code in (1002, 1010, 1008):
+        return False
+    text = ' '.join(str(result.get(k) or '') for k in ('error', 'message')).lower()
+    if not text:
+        text = json.dumps(result.get('context') or {}, ensure_ascii=False).lower()
+    return any(h in text for h in _IMAGE_REJECTED_HINTS)
+
+
+def _stream_image_rejected(error) -> bool:
+    """流式请求是不是因为「上游不吃图」被拒（且不是限流，可剥图重来）。"""
+    details = getattr(error, 'details', None) or {}
+    code = details.get('error_code')
+    if code not in ('STREAM_HTTP', 'STREAM_ERROR'):
+        return False
+    if details.get('retryable'):
+        return False
+    status = details.get('status')
+    if status is not None and not (400 <= int(status) < 500):
+        return False
+    text = str(error or '').lower()
+    return any(h in text for h in _IMAGE_REJECTED_HINTS)
+
+
+def _has_image_parts(messages) -> bool:
+    return any(
+        isinstance(m.get('content'), list)
+        and any(isinstance(p, dict) and p.get('type') == 'image_url'
+                for p in m['content'])
+        for m in (messages or ()) if isinstance(m, dict)
+    )
+
+
+def _strip_image_parts(messages) -> Optional[List[Dict[str, Any]]]:
+    """去掉 ``image_url`` 段，把该消息压回纯文本（保留文本段与占位）。"""
+    out: List[Dict[str, Any]] = []
+    changed = False
+    for m in messages or ():
+        if not isinstance(m, dict) or not isinstance(m.get('content'), list):
+            out.append(m)
+            continue
+        kept = []
+        for part in m['content']:
+            if isinstance(part, dict) and part.get('type') == 'image_url':
+                changed = True
+                continue
+            kept.append(part)
+        text = '\n'.join(str(p.get('text') or '') for p in kept
+                         if isinstance(p, dict) and p.get('type') == 'text')
+        if not text.strip():
+            text = '（本轮图片因模型不支持看图未能发送）'
+        out.append({**m, 'content': text})
+    return out if changed else None
+
+
 
 def _result_retryable(result: Dict[str, Any]) -> bool:
     """非流式 call() 的失败结果值不值得再试一次（限流/超时/5xx/网络）。"""
@@ -175,10 +246,15 @@ class PlatformLLMPort(LLMPort):
         self.user_id = int(user_id or 0)
         # 最近一次流式调用累计的用量（路由层据此同步记账）
         self.last_usage: Dict[str, Any] = {}
+        # 最近一次调用是否发生了多模态降级（图片被上游拒绝 → 去掉图重发）。
+        # 契约层 ``LLMResult.metadata`` 是 frozen dataclass，端口不能回写请求，
+        # 只能随返回结果一起报；流式则用 ``meta`` 帧带出去。
+        self.last_multimodal_fallback: Dict[str, Any] = {}
         self.service = service or ConfigAwareLLMService()
         self.feature = feature
 
     def complete(self, request: LLMRequest) -> LLMResult:
+        self.last_multimodal_fallback = {}
         messages: List[Dict[str, Any]] = []
         if request.system:
             messages.append({'role': 'system', 'content': request.system})
@@ -204,6 +280,13 @@ class PlatformLLMPort(LLMPort):
             result = self.service.call(**call_kwargs)
             if result.get('success'):
                 break
+            # 第一道自救：上游不吃图片（4xx「不支持 image_url」）时，把图剥掉
+            # 用纯文本重发一次。用户问「图里有什么」至少还能得到「我看不到图，
+            # 但文件名是 xxx」；直接抛错等于对话挂掉。
+            if _looks_like_image_rejected(result) and _has_image_parts(call_kwargs['messages']):
+                fallback = self._fallback_without_images(call_kwargs, result)
+                if fallback is not None:
+                    return fallback
             if not _result_retryable(result) or attempt_no > _MAX_RETRIES:
                 break
             wait = _backoff_seconds(attempt_no - 1)
@@ -225,6 +308,42 @@ class PlatformLLMPort(LLMPort):
             tokens_in=(result.get('usage') or {}).get('prompt_tokens'),
             tokens_out=(result.get('usage') or {}).get('completion_tokens'),
             finish_reason='tool_calls' if result.get('tool_calls') else 'stop',
+            metadata=dict(self.last_multimodal_fallback),
+        )
+
+    # ── 多模态降级 ──────────────────────────────────────────
+    def _fallback_without_images(self, call_kwargs: Dict[str, Any],
+                                 failed: Dict[str, Any]) -> Optional[LLMResult]:
+        """把请求里的多模态段折叠成文本占位，重发一次纯文本请求。
+
+        不重试（这是一次有意的降级，再试同样的请求只会再被拒一遍）；
+        降级结果写进 ``last_multimodal_fallback``，由调用方并进消息 metadata。
+        """
+        text_messages = _strip_image_parts(call_kwargs['messages'])
+        if text_messages is None:
+            return None
+        self.last_multimodal_fallback = {
+            'multimodal_fallback': True,
+            'multimodal_fallback_reason':
+                f'上游不接受图片内容（{str(failed.get("error") or "")[:160]}），已按纯文本重发',
+        }
+        try:
+            result = self.service.call(**{**call_kwargs, 'messages': text_messages})
+        except Exception:  # noqa: BLE001 — 降级请求本身失败，交回正常错误处理
+            self.last_multimodal_fallback = {}
+            return None
+        if not result.get('success'):
+            # 降级仍然失败：回到常规重试/错误路径，由外层决定怎么报。
+            self.last_multimodal_fallback = {}
+            return None
+        return LLMResult(
+            text=result.get('data') or '',
+            tool_calls=_tool_calls_from_openai(result.get('tool_calls')),
+            model=result.get('model'),
+            tokens_in=(result.get('usage') or {}).get('prompt_tokens'),
+            tokens_out=(result.get('usage') or {}).get('completion_tokens'),
+            finish_reason='tool_calls' if result.get('tool_calls') else 'stop',
+            metadata=dict(self.last_multimodal_fallback),
         )
 
     # ── 流式 ────────────────────────────────────────────────
@@ -403,6 +522,12 @@ class PlatformLLMPort(LLMPort):
                 details={'error_code': 'BUDGET_EXCEEDED'})
 
         spec = self._stream_request(request)
+        # 多模态：首帧之前先降级探路。流已经开始产出字节后再重发会重复输出，
+        # 所以「上游不吃图」必须在第一帧之前判定：先发一个极小的纯文本探测请求？
+        # 不行——那会白花一次模型调用。实际做法是：带图的请求如果在**第一帧之前**
+        # 被 4xx 拒绝（错误码 STREAM_HTTP / 图片被拒），剥掉图重建 spec 重来一次。
+        self.last_multimodal_fallback = {}
+        fallback_applied = False
         # 计量：流式结束后按 usage 落一条 ai_request_logs，与 call() 同口径
         # （预算读的就是这张表；不记账等于流式白嫖）。
         started = time.time()
@@ -410,13 +535,43 @@ class PlatformLLMPort(LLMPort):
         error_text: Optional[str] = None
         try:
             yield ('meta', {'model': spec['model']})
-            for event in self._stream_frames(spec):
-                if event[0] == 'usage':
-                    usage = event[1] or {}
-                    for k in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
-                        collected_usage[k] = collected_usage.get(k, 0) + int(usage.get(k) or 0)
-                # usage 继续透传：包内工具循环要用它填消息的 token 字段
-                yield event
+            events = self._stream_frames(spec)
+            produced_before_error = False
+            try:
+                for event in events:
+                    if event[0] == 'usage':
+                        usage = event[1] or {}
+                        for k in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
+                            collected_usage[k] = collected_usage.get(k, 0) + int(usage.get(k) or 0)
+                    produced_before_error = True
+                    # usage 继续透传：包内工具循环要用它填消息的 token 字段
+                    yield event
+            except PersonalAgentError as exc:
+                if (not fallback_applied and not produced_before_error
+                        and _stream_image_rejected(exc)
+                        and _has_image_parts(spec['payload']['messages'])):
+                    text_messages = _strip_image_parts(spec['payload']['messages'])
+                    if text_messages is not None:
+                        fallback_applied = True
+                        self.last_multimodal_fallback = {
+                            'multimodal_fallback': True,
+                            'multimodal_fallback_reason':
+                                f'上游不接受图片内容（{str(exc)[:160]}），已按纯文本重发',
+                        }
+                        spec = {**spec, 'payload': {**spec['payload'],
+                                                    'messages': text_messages}}
+                        # 降级事实要到达外层：工具循环读 meta 帧落进消息 metadata
+                        yield ('meta', dict(self.last_multimodal_fallback))
+                        for event in self._stream_frames(spec):
+                            if event[0] == 'usage':
+                                usage = event[1] or {}
+                                for k in ('prompt_tokens', 'completion_tokens',
+                                          'total_tokens'):
+                                    collected_usage[k] = (collected_usage.get(k, 0)
+                                                          + int(usage.get(k) or 0))
+                            yield event
+                        return
+                raise
         except BaseException as exc:  # noqa: BLE001 — 中断也要记账
             error_text = str(exc) or type(exc).__name__
             # 记账放 finally（见下）；这里只补错误信息
@@ -474,10 +629,16 @@ class PlatformLLMPort(LLMPort):
         ``services.ai`` 目前只转发 role/content；工具循环需要把
         ``tool_calls`` 与 ``tool_call_id`` 也带上，否则模型看不到自己上次的
         工具请求与结果。这里只做透传，不做改写。
+
+        ``content`` 允许是段数组（多模态：``[{'type':'text'}, {'type':'image_url'}]``），
+        必须原样放行——``content or ''`` 会把空内容吞掉，但非空数组是合法形状。
         """
         out: List[Dict[str, Any]] = []
         for m in messages or ():
-            item = {'role': m.get('role') or 'user', 'content': m.get('content') or ''}
+            content = m.get('content')
+            if not isinstance(content, (str, list)):
+                content = '' if content is None else str(content)
+            item = {'role': m.get('role') or 'user', 'content': content}
             if m.get('tool_calls'):
                 item['tool_calls'] = m['tool_calls']
             if m.get('tool_call_id'):
