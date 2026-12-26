@@ -154,6 +154,29 @@ def delete_personal_conversation(conversation_id: int):
         return _error(e)
 
 
+@agents_bp.route('/personal/conversations/<int:conversation_id>/read',
+                 methods=['POST'])
+@unified_auth_required
+def mark_personal_conversation_read(conversation_id: int):
+    """置读：把会话已读水位推到指定消息（缺省 = 该会话最新一条）。
+
+    主动推送/提醒落在 digest 会话里，前端打开会话后调这里清角标；
+    属于别人的会话一律 404（不泄露存在性）。
+    """
+    try:
+        payload = _body()
+        _unknown(payload, {'message_id'})
+        from api import personal_agent_digest as digest_mod
+        result = digest_mod.mark_conversation_read(
+            int(get_current_user().id), conversation_id,
+            message_id=_int_field(payload, 'message_id', required=False))
+        if result is None:
+            return ApiResponse.not_found('conversation not found').to_response()
+        return ApiResponse.success(result, 'Conversation marked read').to_response()
+    except PersonalAgentError as e:
+        return _error(e)
+
+
 @agents_bp.route('/personal/conversations/<int:conversation_id>/messages',
                  methods=['GET'])
 @unified_auth_required

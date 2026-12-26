@@ -1435,8 +1435,34 @@ class _ChatAdapter:
         _, profile = self._profile()
         data = chat.list_conversations(profile, kind=kind, task_id=task_id,
                                        page=page, per_page=per_page)
-        data['items'] = [c.to_dict() for c in data['items']]
+        items = [c.to_dict() for c in data['items']]
+        data['items'] = self._fill_unread(user, items)
         return data
+
+    def _fill_unread(self, user, items):
+        """按会话已读水位补算未读：契约层的 ``Conversation.unread`` 恒为 0。
+
+        主动推送与提醒都落在 ``kind=digest`` 会话里，没有这一步，聊天页
+        永远看不出「助手给我推了几条还没看」。
+        """
+        if not items:
+            return items
+        try:
+            from models import PersonalAgentChatMessage, PersonalAgentConversation
+            from api import personal_agent_digest as digest_mod
+            uid = int(getattr(user, 'id', 0) or 0)
+            ids = [int(item['id']) for item in items if item.get('id')]
+            rows = {row.id: row.last_read_message_id
+                    for row in (PersonalAgentConversation.query
+                                .filter(PersonalAgentConversation.id.in_(ids),
+                                        PersonalAgentConversation.user_id == uid)
+                                .all())}
+            for item in items:
+                item['unread'] = digest_mod.conversation_unread(
+                    int(item['id']), rows.get(int(item.get('id') or 0)))
+        except Exception:  # noqa: BLE001 — 角标算不出来不该让列表整个挂掉
+            log.debug('personal_agent.unread_lookup_failed', exc_info=True)
+        return items
 
     def create_conversation(self, user, *, title=None, kind='chat', task_id=None,
                             project_id=None, metadata=None):

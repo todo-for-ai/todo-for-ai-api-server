@@ -301,6 +301,13 @@ class PersonalAgentConversation(BaseModel):
         comment='可选：围绕某个项目',
     )
     last_message_at = Column(DateTime, nullable=True, comment='最后一条消息时间')
+    # 已读水位：本会话里最近一次被用户读到（或置读）的消息 id。
+    # 契约层的 Conversation.unread 结构一直存在但宿主此前恒填 0；有了这个水位，
+    # 主动推送/提醒落在 digest 会话后，列表能给出真实未读角标。
+    last_read_message_id = Column(
+        BigInteger, nullable=True,
+        comment='已读水位：最近一次读到的消息 id（空=从未读过）',
+    )
     payload = Column(JSON, nullable=True, comment='附加元数据')
 
     user = relationship('User', foreign_keys=[user_id])
