@@ -232,7 +232,67 @@ def test_history_images_fold_after_one_round(client, db_session, monkeypatch,
     assert listing['data']['total'] == 4
 
 
-# ── #4 边界：>2MB 不送图、>4 张只送 4 张 ──────────────────────────
+# ── 流式：首帧前被拒也降级，meta 帧带 fallback 给工具循环 ─────────
+
+def test_stream_degrades_before_first_frame(client, db_session, monkeypatch,
+                                           upload_root):
+    """流式端点同样要在「上游不吃图」时降级，且降级事实经 meta 帧到达消息 metadata。
+
+    这里走真实的 ``PlatformLLMPort.stream``（只把底层帧源换成脚本：第一次带图
+    抛 400 STREAM_HTTP + image_url 文案，第二次纯文本正常）。
+    """
+    user = _make_user(db_session)
+    _make_org(db_session, user)
+    _provision(client, user)
+    image_id = _upload(client, user, "截图.png", PNG_1PX).get_json()['data']['id']
+
+    from api import personal_agent_chat_host as host
+    from personal_agent.contracts import ErrorCode, PersonalAgentError
+
+    monkeypatch.setenv('PERSONAL_AGENT_LLM_BASE_URL', 'http://llm.invalid/v1')
+    monkeypatch.setenv('PERSONAL_AGENT_LLM_API_KEY', 'k')
+    monkeypatch.setenv('PERSONAL_AGENT_LLM_MODEL', 'text-only')
+
+    seen = []
+
+    def _fake_frames(_self, spec):
+        messages = spec['payload']['messages']
+        seen.append(messages)
+        has_image = any(isinstance(m.get('content'), list) for m in messages)
+        if has_image:
+            raise PersonalAgentError(
+                '模型返回 400: image_url is not supported by this model',
+                ErrorCode.UNAVAILABLE,
+                details={'error_code': 'STREAM_HTTP', 'status': 400})
+        yield ('text_delta', '图片我看不了，但文件名是 截图.png。')
+
+    monkeypatch.setattr(host.PlatformLLMPort, '_stream_frames', _fake_frames)
+    monkeypatch.setattr(host.PlatformLLMPort, 'complete',
+                        lambda _self, request: (_raise_no_complete()))
+
+    resp = client.post(f"{BASE_URL}/agents/personal/chat/stream",
+                       json={'text': '这张图里有什么？',
+                             'attachments': [{'type': 'image', 'id': image_id}],
+                             'with_tools': False},
+                       headers=_headers(user))
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_data(as_text=True)
+    assert '截图.png' in body
+    # 第一次带图被拒，第二次剥图成功
+    assert len(seen) == 2, seen
+    assert any(isinstance(m.get('content'), list) for m in seen[0])
+    assert not any(isinstance(m.get('content'), list) for m in seen[1])
+
+    from models.personal_agent import PersonalAgentChatMessage
+    row = (PersonalAgentChatMessage.query
+           .filter(PersonalAgentChatMessage.role == 'assistant')
+           .order_by(PersonalAgentChatMessage.id.desc()).first())
+    assert row and (row.payload or {}).get('multimodal_fallback') is True, row.payload
+
+
+def _raise_no_complete():
+    raise AssertionError('流式端点不该回落到 complete()')
+
 
 def test_oversize_and_count_limits_fall_back_to_text(client, db_session,
                                                     monkeypatch, upload_root):
