@@ -13,6 +13,9 @@ PyMySQL==1.1.0
 # 工具库
 python-dotenv==1.0.0
 redis==5.0.1
+# 个人代理附件：PDF 正文抽取（pypdf）。缺失时上传仍成功（只是 text_excerpt 为空，
+# 模型会被告知「未能抽取正文」），所以这是可选依赖，由代码 try/import 兜底。
+pypdf>=5.0.0
 
 # HTTP 客户端
 requests==2.31.0
