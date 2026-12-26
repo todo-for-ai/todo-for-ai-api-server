@@ -20,6 +20,60 @@ from .scopes import dedupe_key_of
 
 log = logging.getLogger(__name__)
 
+# 单作用域记忆条数上限。没有上限时 USER 作用域会被每轮对话记录灌满
+# （一个重度用户几个月就是几千条），召回窗口只有前 200 行，真正的事实被
+# 噪声挤出前几名。超出后按 ``rank_score`` 从低到高软删（is_valid=0），
+# 人工创建/编辑过的条目**永不淘汰**（宁可超限，人写的东西不能被机器挤掉）。
+MAX_MEMORIES_PER_SCOPE = 200
+
+# 召回配额：低价值条目（机器写的、置信度低于阈值）每个作用域最多占一个坑。
+# 没有这条配额时，一批命中同一关键词的「对话记录」（旧沉淀路径 confidence=55）
+# 会按条数挤掉真正的事实——召回窗口只有 per_scope 个位置。
+LOW_CONFIDENCE_THRESHOLD = 60
+LOW_CONFIDENCE_QUOTA = 1
+
+
+def rank_score(row) -> int:
+    """记忆的「值得留下」打分（淘汰与召回共用同一口径）。
+
+    置信度是主序；人工确认（human_edited）显著加权——人写的就是比模型
+    抽的可信；被反复召回（access_count）说明它真的有用，给一个封顶的加成，
+    防止几条高频记忆永远霸榜把新事实压死。
+    """
+    try:
+        access = int(row.access_count or 0)
+    except (TypeError, ValueError):
+        access = 0
+    return (int(row.confidence or 0)
+            + (15 if row.human_edited else 0)
+            + min(20, access) * 2)
+
+
+def _prune_scope(scope) -> int:
+    """按打分淘汰该作用域超限的记忆（软删）。返回淘汰条数。"""
+    base = [
+        AgentMemory.organization_id == scope.organization_id,
+        AgentMemory.scope_type == scope.scope_type.value,
+        AgentMemory.scope_id == scope.scope_id,
+        AgentMemory.is_valid == 1,
+    ]
+    total = AgentMemory.query.filter(*base).count()
+    if total <= MAX_MEMORIES_PER_SCOPE:
+        return 0
+    # 候选全取出来在内存里按 ``rank_score`` 排序：rank_score 依赖 access_count
+    # 加成，与 SQL 的 (confidence, access_count) 主序并不等价（confidence 90 /
+    # 访问 0 分低于 confidence 60 / 访问 20 分），用 SQL 预筛会在边界上删错行。
+    candidates = (
+        AgentMemory.query.filter(*base, AgentMemory.human_edited == 0).all()
+    )
+    chosen = sorted(candidates, key=lambda r: (rank_score(r), r.id))
+    to_remove = chosen[:max(0, total - MAX_MEMORIES_PER_SCOPE)]
+    for row in to_remove:
+        row.is_valid = 0
+    if to_remove:
+        db.session.commit()
+    return len(to_remove)
+
 
 def remember(scope, kind, title, content, *, source_type='manual',
              source_task_id=None, agent_id=None, confidence=70,
@@ -78,7 +132,37 @@ def remember(scope, kind, title, content, *, source_type='manual',
     )
     db.session.add(row)
     db.session.commit()
+    # 上限治理：写成功后按打分淘汰超出的低价值条目（human_edited 不删）。
+    # 放在这里而不是定时任务里：用户可见的记忆数上限必须是「写入时就成立」
+    # 的不变量，否则召回窗口会被越写越长的尾巴稀释。
+    try:
+        _prune_scope(scope)
+    except Exception:  # noqa: BLE001 — 淘汰失败不影响本次写入
+        db.session.rollback()
+        log.warning('memory.prune_failed', exc_info=True)
     return {'memory': row, 'created': True}
+
+
+def _apply_low_confidence_quota(matched, limit):
+    """从已排序的命中里取前 ``limit`` 条，低价值条目最多占 ``LOW_CONFIDENCE_QUOTA`` 个坑。
+
+    低价值 = 机器写的（human_edited=0）且原始置信度 < ``LOW_CONFIDENCE_THRESHOLD``。
+    人工条目永远不算低价值。配额按**原始置信度**算而不是 ``rank_score``：后者
+    叠加了访问次数，一条被召回很多次的「对话记录」依旧只是流水，不该借此挤掉事实。
+    """
+    results = []
+    low_used = 0
+    for item in matched:
+        row = item['row']
+        low = (not row.human_edited) and int(row.confidence or 0) < LOW_CONFIDENCE_THRESHOLD
+        if low:
+            if low_used >= LOW_CONFIDENCE_QUOTA:
+                continue
+            low_used += 1
+        results.append(item)
+        if len(results) >= limit:
+            break
+    return results
 
 
 def recall(scope_chain, query, top_k=3, per_scope=2):
@@ -139,18 +223,15 @@ def _recall_scope(ref, keywords, per_scope):
             matched.append({
                 'row': row,
                 'snippet': _snippet(row.content, keywords),
-                # 人工创建/编辑过的记忆可信度更高（+10 排序加权）
-                'confidence': (
-                    int(row.confidence or 0)
-                    + (10 if row.human_edited else 0)
-                    + score * 5
-                ),
+                # 与淘汰同一口径的打分 + 关键词命中加成：人工编辑过（+15）、
+                # 反复被召回（access_count 封顶 +40）的记忆更容易排到前面。
+                'confidence': rank_score(row) + score * 5,
                 '_precedence': list(SCOPE_PRECEDENCE).index(
                     MemoryScopeType(row.scope_type)
                 ),
             })
     matched.sort(key=lambda h: -h['confidence'])
-    results = matched[:per_scope]
+    results = _apply_low_confidence_quota(matched, per_scope)
 
     # 召回计数（学习信号）；失败不阻断
     try:

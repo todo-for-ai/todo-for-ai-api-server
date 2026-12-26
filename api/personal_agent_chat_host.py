@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -1316,6 +1317,97 @@ def _enum(value) -> str:
 # 服务门面：契约 / 宿主的粘合
 # ---------------------------------------------------------------------------
 
+# ── 记忆抽取（抽取式沉淀：只记「值得记住的事实」） ────────────────
+
+# 命中这些词才值得花一次小模型调用去抽取：日常寒暄/问答不该沉淀，
+# 「以后/记住/偏好」这类话才是长期有效的事实。
+_MEMORY_HINT_WORDS = ('记住', '记一下', '记得', '以后', '之后都', '今后',
+                      '别再', '不要再', '每次', '一律', '偏好', '我喜欢',
+                      '我不喜欢', '默认', '习惯', '称呼我', '叫我')
+
+_MEMORY_EXTRACT_PROMPT = (
+    '你是记忆抽取器。判断下面这轮对话里有没有**值得长期记住、以后还会用到**的'
+    '事实（用户偏好、规矩、称呼、习惯），有就输出一个 JSON 对象，没有就只输出 '
+    'null。\n'
+    'JSON 字段：kind（只能是 preference/rule/insight/pattern/solution/summary 之'
+    '一）、title（不超过 40 字，概括这条要求）、content（一两句话写清事实本身）、'
+    'confidence（0-100，越明确越高）。\n'
+    '不要编造：对话里没说的事不能写；只是提问/寒暄/一次性的任务安排不算长期事实。\n\n'
+    '【用户】{user}\n【助手】{reply}'
+)
+
+
+def memory_extract_enabled() -> bool:
+    """开关：抽取会给「命中候选词」的对话多一次小模型调用。
+
+    默认开启（不开就没有任何质量治理，记忆库会被整段对话流水灌满）；
+    只有命中 ``_MEMORY_HINT_WORDS`` 的轮次才会真的调用，寒暄/问答不花额度。
+    ``PERSONAL_AGENT_MEMORY_EXTRACT=0``（或 false/off/no）显式关闭。
+    """
+    raw = os.environ.get('PERSONAL_AGENT_MEMORY_EXTRACT')
+    if raw is None:
+        return True
+    return str(raw).strip().lower() not in ('0', 'false', 'off', 'no')
+
+
+def parse_memory_json(text) -> Optional[Dict[str, Any]]:
+    """把抽取器的模型输出解析成 dict；``null``/空/坏 JSON 一律 None。
+
+    小模型即使被要求「只输出 JSON」也常带解释文字或 ```` ```json ```` 围栏，
+    直接 ``json.loads`` 会整轮抽取失败（等于白花一次调用还什么都没记）。
+    """
+    raw = str(text or '').strip()
+    if not raw or raw.lower() == 'null':
+        return None
+    candidates = [raw]
+    fenced = raw.split('```')
+    candidates.extend(part.strip().removeprefix('json').strip()
+                      for part in fenced[1::2])
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _memory_extractor(llm, user_id):
+    """构造给契约层 ``send()`` 的抽取器；关闭时返回 None（旧行为）。"""
+    if not memory_extract_enabled():
+        return None
+
+    def _extract(turn_text: str, reply_text: str):
+        text = (turn_text or '').strip()
+        if not text:
+            return None
+        # 低成本的候选过滤：没有「长期事实」意味的话不花模型调用。
+        if not any(w in text for w in _MEMORY_HINT_WORDS):
+            return None
+        try:
+            result = llm.service.call(
+                feature='personal_agent_memory_extract',
+                messages=[{'role': 'user', 'content': _MEMORY_EXTRACT_PROMPT.format(
+                    user=_clip(text, 800), reply=_clip(reply_text or '', 800))}],
+                user_id=user_id,
+                use_cache=False,
+                temperature=0.0,
+                max_tokens=300,
+                response_format='json',
+            )
+        except Exception:  # noqa: BLE001 — 抽取是增强，失败即「不记」
+            log.warning('personal_agent.memory_extract.call_failed', exc_info=True)
+            return None
+        if not result.get('success'):
+            return None
+        return parse_memory_json(result.get('data') or '')
+
+    return _extract
+
+
 def service_for(user) -> '_ChatAdapter':
     return _ChatAdapter(user)
 
@@ -1385,7 +1477,8 @@ class _ChatAdapter:
         owner, profile = self._profile()
         llm = PlatformLLMPort(owner.id)
         host = self._tool_host(owner, profile, turn, with_tools)
-        reply = chat.send(profile, owner, turn, llm=llm, tool_host=host)
+        reply = chat.send(profile, owner, turn, llm=llm, tool_host=host,
+                          memory_extractor=_memory_extractor(llm, owner.id))
         _notify_sse(owner, reply)
         return reply
 
@@ -1397,8 +1490,9 @@ class _ChatAdapter:
         self._llm = llm
         host = self._tool_host(owner, profile, turn, with_tools)
         usage_acc: Dict[str, int] = {}
-        for name, payload in chat.stream_reply(profile, owner, turn, llm=llm,
-                                               tool_host=host):
+        for name, payload in chat.stream_reply(
+                profile, owner, turn, llm=llm, tool_host=host,
+                memory_extractor=_memory_extractor(llm, owner.id)):
             if name == 'usage' and isinstance(payload, dict):
                 for k in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
                     if payload.get(k):
