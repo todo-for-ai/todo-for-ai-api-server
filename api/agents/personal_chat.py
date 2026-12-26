@@ -182,6 +182,7 @@ def _parse_turn(payload):
     attachments = payload.get('attachments') or []
     if not isinstance(attachments, list):
         raise PersonalAgentError('attachments must be an array')
+    attachments = _hydrate_attachment_refs(attachments)
     meta = payload.get('metadata') or {}
     if not isinstance(meta, dict):
         raise PersonalAgentError('metadata must be an object')
@@ -193,6 +194,31 @@ def _parse_turn(payload):
         attachments=attachments,
         metadata=meta,
     )
+
+
+def _hydrate_attachment_refs(attachments):
+    """把上传得到的 ``{type:file_ref|image, id}`` 补成带正文的契约附件。
+
+    客户端只传 ``id``：正文必须由服务器从自己的库里读，不能让客户端用
+    ``text_excerpt`` 伪造一段「文件内容」。不属于本人的 id 静默跳过（与契约
+    「一条坏引用不该打掉整轮对话」的口径一致）。其余旧形状原样透传。
+    """
+    if not attachments:
+        return attachments
+    from api.personal_agent_attachments import resolve_ref_for_chat
+    user = get_current_user()
+    out = []
+    for raw in attachments:
+        kind = ''
+        if isinstance(raw, dict):
+            kind = str(raw.get('type') or raw.get('kind') or '').strip().lower()
+        if kind in ('file_ref', 'image') and isinstance(raw, dict):
+            resolved = resolve_ref_for_chat(getattr(user, 'id', 0), raw)
+            if resolved is not None:
+                out.append({k: v for k, v in resolved.items() if k != 'kind'})
+            continue
+        out.append(raw)
+    return out
 
 
 @agents_bp.route('/personal/chat', methods=['POST'])

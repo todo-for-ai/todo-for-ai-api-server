@@ -364,6 +364,48 @@ class PersonalAgentChatMessage(BaseModel):
         return data
 
 
+class PersonalAgentAttachment(BaseModel):
+    """用户上传给个人代理的一个文件（截图 / PDF / 纯文本）。
+
+    对话的 ``attachments`` 里只带 ``id`` 引用；正文由服务器读盘后按需渲染，
+    所以这张表存**元数据 + 抽取出的正文摘要**，不存二进制本身（二进制在
+    ``uploads/personal/<user>/<yyyymm>/`` 下，按用户分区）。
+
+    隔离：所有查询必须带 ``user_id``；文件路径永远由服务器从
+    ``stored_name`` 拼出来，绝不接受客户端传来的路径。
+    """
+
+    __tablename__ = 'personal_agent_attachments'
+    __table_args__ = (
+        Index('ix_personal_agent_attachments_user', 'user_id', 'id'),
+    )
+
+    user_id = Column(
+        Integer, ForeignKey('users.id'), nullable=False, index=True,
+        comment='归属用户（下载/使用只对本人开放）',
+    )
+    kind = Column(
+        String(20), nullable=False,
+        comment='image / pdf / text（驱动下游是否走多模态）',
+    )
+    original_name = Column(String(255), nullable=True, comment='原始文件名')
+    stored_name = Column(String(255), nullable=False, comment='落盘文件名')
+    file_path = Column(String(512), nullable=False,
+                       comment='相对 uploads/personal 的路径')
+    size = Column(BigInteger, nullable=False, default=0, comment='字节数')
+    mime = Column(String(128), nullable=True, comment='MIME 类型')
+    text_excerpt = Column(Text, nullable=True, comment='抽取出的正文（截断）')
+    excerpt_chars = Column(Integer, nullable=False, default=0,
+                           comment='抽取正文长度（0 表示没抽到）')
+
+    def to_dict(self):
+        data = super().to_dict(exclude=['file_path'])
+        data['text_preview'] = (
+            (self.text_excerpt or '')[:400] if self.text_excerpt else None
+        )
+        return data
+
+
 class PersonalAgentReminder(BaseModel):
     """个人代理的一次提醒（「三点提醒我回评审意见」）。
 
