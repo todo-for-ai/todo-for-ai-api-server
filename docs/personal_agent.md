@@ -122,11 +122,15 @@ v0.1 的个人代理只有「协作骨架」（画像/记忆/私信/委托）。
 
 独立包源码仓库是 `todo-for-ai/personal-agent-backend`（原 `personal-agent`），
 `requirements.txt` 仍用**仓库内 vendored wheel**
-（`vendor/personal_agent-0.3.1-py3-none-any.whl`，分发包名未变）；两个
+（`vendor/personal_agent-0.3.2-py3-none-any.whl`，分发包名未变）；两个
 Dockerfile 都会把 `vendor/` 复制到 `/app/vendor`。升级流程：在
 `personal-agent-backend` 打 tag → `pip wheel --no-deps -w vendor` → 提交新 wheel 并同步 requirements。
 0.3.1 起：系统提示改为「护栏 + 用户自述 + 人格预设追加段」，`settings.skills`
 控制工具面（关掉的工具不出现在 `specs()`，手工调用返回 `details.code=TOOL_DISABLED`）。
+0.3.2 起：`skills.memory=off` 同时停掉三件事——提示不再注入「关于对话者的记忆」、
+宿主不再挂对话沉淀抽取器（`_memory_extractor` 返回 None）、`recall_memory` 工具不暴露；
+`skills.inbox=off` 时 `inbox_summary` 同理。【工具】提示行只列开启的技能，全关时明说
+「本轮没有开启任何工具技能，不要编造」。
 
 ## 验证
 

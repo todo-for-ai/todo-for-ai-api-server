@@ -334,3 +334,76 @@ def test_profile_payload_shape_used_by_webpage_is_accepted(client, db_session):
     assert settings["persona_preset"] == "brief"
     assert settings["skills"]["inbox"] is False
     assert settings["push"]["interval_minutes"] == 120
+
+
+# ── 5. skills.memory 的完整语义（0.3.2 审查补齐）─────────────────────
+
+def test_memory_skill_off_stops_prompt_injection_and_extraction(client, db_session):
+    """关掉 skills.memory 要停三件事：提示不再注入记忆、不再挂沉淀抽取器、工具不暴露。
+
+    只摘工具不够——助手仍能从系统提示读到记忆、对话沉淀仍会往记忆库写，
+    那开关就是假的。
+    """
+    from api import personal_agent_chat_host as host_mod
+    from personal_agent.platform import chat_service as chat
+
+    user = _make_user(db_session)
+    _make_org(db_session, user)
+    _provision(client, user)
+    profile = _owner_profile(user)
+
+    from personal_agent.platform import service as svc
+    svc.remember_memory(profile, "喜欢短回复", "老板偏好直接给结论，不要铺垫。")
+
+    prompt = chat.build_system_prompt(profile, user, intent="周报")
+    assert "【关于对话者的记忆】" in prompt
+    assert "喜欢短回复" in prompt
+
+    def fake_llm():
+        class _L:
+            service = None
+        return _L()
+
+    # 默认（memory 开）：抽取器存在
+    assert host_mod._memory_extractor(fake_llm(), user.id, profile) is not None
+
+    resp = _put_settings(client, user, {"skills": {"memory": False}})
+    assert resp.status_code == 200, resp.get_json()
+    profile = _owner_profile(user)
+
+    prompt = chat.build_system_prompt(profile, user, intent="周报")
+    assert "【关于对话者的记忆】" not in prompt
+    assert "喜欢短回复" not in prompt
+
+    assert host_mod._memory_extractor(fake_llm(), user.id, profile) is None
+    tool_names = [s.name for s in chat.HostToolHost(profile, user).specs()]
+    assert "recall_memory" not in tool_names
+    assert "inbox_summary" in tool_names  # 只关记忆，别的技能不受影响
+
+
+def test_tool_hint_lists_only_enabled_skills(client, db_session):
+    """【工具】提示行按开启技能裁剪；四项全关时明说「没有开启任何工具技能」。"""
+    from personal_agent.platform import chat_service as chat
+
+    user = _make_user(db_session)
+    _make_org(db_session, user)
+    _provision(client, user)
+    profile = _owner_profile(user)
+
+    prompt = chat.build_system_prompt(profile, user)
+    hint = [ln for ln in prompt.splitlines() if ln.startswith("【工具】")][0]
+    for k in ("任务", "提醒", "收件箱", "记忆"):
+        assert k in hint, hint
+
+    assert _put_settings(client, user, {"skills": {"tasks": False, "inbox": False}}).status_code == 200
+    hint = [ln for ln in chat.build_system_prompt(_owner_profile(user), user).splitlines()
+            if ln.startswith("【工具】")][0]
+    assert "提醒" in hint and "记忆" in hint
+    assert "任务" not in hint and "收件箱" not in hint
+
+    all_off = {"tasks": False, "reminders": False, "inbox": False, "memory": False}
+    assert _put_settings(client, user, {"skills": all_off}).status_code == 200
+    hint = [ln for ln in chat.build_system_prompt(_owner_profile(user), user).splitlines()
+            if ln.startswith("【工具】")][0]
+    assert "没有开启任何工具技能" in hint
+    assert "不要编造" in hint

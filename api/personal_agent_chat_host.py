@@ -1392,10 +1392,20 @@ def parse_memory_json(text) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _memory_extractor(llm, user_id):
-    """构造给契约层 ``send()`` 的抽取器；关闭时返回 None（旧行为）。"""
+def _memory_extractor(llm, user_id, profile=None):
+    """构造给契约层 ``send()`` 的抽取器；关闭时返回 None（旧行为）。
+
+    ``settings.skills.memory`` 关闭时同样返回 None：否则用户关掉「记忆」，
+    对话沉淀照样往记忆库写——开关只在读端生效、写端照旧，就不成立。
+    """
     if not memory_extract_enabled():
         return None
+    if profile is not None:
+        try:
+            if not chat.resolve_skills(profile).get('memory', True):
+                return None
+        except Exception:  # noqa: BLE001 — 读开关失败不该阻断对话
+            log.debug('personal_agent.memory_extract.skill_lookup_failed', exc_info=True)
 
     def _extract(turn_text: str, reply_text: str):
         text = (turn_text or '').strip()
@@ -1516,7 +1526,7 @@ class _ChatAdapter:
         llm = PlatformLLMPort(owner.id)
         host = self._tool_host(owner, profile, turn, with_tools)
         reply = chat.send(profile, owner, turn, llm=llm, tool_host=host,
-                          memory_extractor=_memory_extractor(llm, owner.id))
+                          memory_extractor=_memory_extractor(llm, owner.id, profile))
         _notify_sse(owner, reply)
         return reply
 
@@ -1530,7 +1540,7 @@ class _ChatAdapter:
         usage_acc: Dict[str, int] = {}
         for name, payload in chat.stream_reply(
                 profile, owner, turn, llm=llm, tool_host=host,
-                memory_extractor=_memory_extractor(llm, owner.id)):
+                memory_extractor=_memory_extractor(llm, owner.id, profile)):
             if name == 'usage' and isinstance(payload, dict):
                 for k in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
                     if payload.get(k):
