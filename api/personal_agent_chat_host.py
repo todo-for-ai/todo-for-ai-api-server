@@ -831,6 +831,22 @@ _TASK_TOOLS: tuple = (
     ),
 )
 
+# 工具 → 技能开关映射（``profile.settings.skills``）。没列出的注入工具
+# 默认归 ``tasks``；``current_time`` 是纯事实查询，永远可用，显式声明 None。
+_TOOL_SKILLS: dict = {
+    'create_task': 'tasks',
+    'update_task': 'tasks',
+    'get_task': 'tasks',
+    'list_my_tasks': 'tasks',
+    'list_overdue_tasks': 'tasks',
+    'search_tasks': 'tasks',
+    'complete_task': 'tasks',
+    'set_reminder': 'reminders',
+    'list_reminders': 'reminders',
+    'cancel_reminder': 'reminders',
+    'current_time': None,
+}
+
 
 class PlatformToolHost(ToolHost):
     """在默认工具（收件箱/记忆）之上，追加平台动作。"""
@@ -857,7 +873,8 @@ class PlatformToolHost(ToolHost):
                 'set_reminder': self._set_reminder,
                 'list_reminders': self._list_reminders,
                 'cancel_reminder': self._cancel_reminder,
-            })
+            },
+            skill_of=_TOOL_SKILLS)
 
     @property
     def conversation_id(self):
@@ -1476,6 +1493,8 @@ class _ChatAdapter:
     # 发言 ---------------------------------------------------------
     def _tool_host(self, owner, profile, turn, with_tools):
         if not with_tools:
+            # 无工具模式没有注入动作，但内置的收件箱/记忆同样受技能开关约束：
+            # 否则「关掉 inbox」在带工具与不带工具两条路径上行为不一致。
             return chat.HostToolHost(profile, owner, extra_tools=())
         # 传可调用对象：动作执行时再解析「当前是哪个会话」（首轮发言会新建会话）
         def _resolve_conv():
