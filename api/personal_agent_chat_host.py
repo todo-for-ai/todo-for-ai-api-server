@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -79,6 +80,95 @@ _RETRYABLE_AI_CODES = (1003, 1004, 1005)
 _RETRYABLE_MESSAGE_HINTS = ('api returned 500', 'api returned 502',
                             'api returned 503', 'api returned 504',
                             'rate limit', 'timeout')
+
+# 上游「不接受图片」的迹象：模型不支持 vision（400 报 image_url / image parts
+# not supported），或网关直接拒绝多模态请求体。命中这些就剥图重发，而不是
+# 把这个 4xx 当成限流去重试（重试同样的图只会再被拒一遍）。
+_IMAGE_REJECTED_HINTS = ('image_url', 'image url', 'image input', 'vision',
+                         'multimodal', 'multi-modal', 'image is not',
+                         'image not supported', 'unsupported image',
+                         "images are not supported", 'invalid content type',
+                         'content type image')
+
+
+def _looks_like_image_rejected(result: Dict[str, Any]) -> bool:
+    """失败结果是不是「图片不被支持」（可剥图降级），而不是限流/鉴权。"""
+    try:
+        code = int(result.get('error_code'))
+    except (TypeError, ValueError):
+        code = None
+    # 限流/鉴权/额度不是图片的问题：剥图重发没有意义
+    if code in _RETRYABLE_AI_CODES or code in (1002, 1010, 1008):
+        return False
+    text = ' '.join(str(result.get(k) or '') for k in ('error', 'message')).lower()
+    if not text:
+        text = json.dumps(result.get('context') or {}, ensure_ascii=False).lower()
+    return any(h in text for h in _IMAGE_REJECTED_HINTS)
+
+
+def _stream_image_rejected(error) -> bool:
+    """流式请求是不是因为「上游不吃图」被拒（且不是限流，可剥图重来）。"""
+    details = getattr(error, 'details', None) or {}
+    code = details.get('error_code')
+    if code not in ('STREAM_HTTP', 'STREAM_ERROR'):
+        return False
+    if details.get('retryable'):
+        return False
+    status = details.get('status')
+    if status is not None and not (400 <= int(status) < 500):
+        return False
+    text = str(error or '').lower()
+    return any(h in text for h in _IMAGE_REJECTED_HINTS)
+
+
+def _has_image_parts(messages) -> bool:
+    return any(
+        isinstance(m.get('content'), list)
+        and any(isinstance(p, dict) and p.get('type') == 'image_url'
+                for p in m['content'])
+        for m in (messages or ()) if isinstance(m, dict)
+    )
+
+
+def _strip_image_parts(messages) -> Optional[List[Dict[str, Any]]]:
+    """去掉 ``image_url`` 段，把该消息压回纯文本（保留文本段与占位）。"""
+    out: List[Dict[str, Any]] = []
+    changed = False
+    for m in messages or ():
+        if not isinstance(m, dict) or not isinstance(m.get('content'), list):
+            out.append(m)
+            continue
+        kept = []
+        for part in m['content']:
+            if isinstance(part, dict) and part.get('type') == 'image_url':
+                changed = True
+                continue
+            kept.append(part)
+        text = '\n'.join(str(p.get('text') or '') for p in kept
+                         if isinstance(p, dict) and p.get('type') == 'text')
+        if not text.strip():
+            text = '（本轮图片因模型不支持看图未能发送）'
+        out.append({**m, 'content': text})
+    return out if changed else None
+
+
+def _llm_result_from(result: Dict[str, Any], *,
+                     metadata: Optional[Dict[str, Any]] = None) -> LLMResult:
+    """把 ``services.ai`` 的 call() 结果折成契约层的 ``LLMResult``。
+
+    ``complete()`` 与多模态降级重发都要做同一件事，抽出来避免两处字段漂移
+    （新增字段时漏改一处会让降级结果与正常结果形状不一致）。
+    """
+    usage = result.get('usage') or {}
+    return LLMResult(
+        text=result.get('data') or '',
+        tool_calls=_tool_calls_from_openai(result.get('tool_calls')),
+        model=result.get('model'),
+        tokens_in=usage.get('prompt_tokens'),
+        tokens_out=usage.get('completion_tokens'),
+        finish_reason='tool_calls' if result.get('tool_calls') else 'stop',
+        metadata=dict(metadata or {}),
+    )
 
 
 def _result_retryable(result: Dict[str, Any]) -> bool:
@@ -175,10 +265,15 @@ class PlatformLLMPort(LLMPort):
         self.user_id = int(user_id or 0)
         # 最近一次流式调用累计的用量（路由层据此同步记账）
         self.last_usage: Dict[str, Any] = {}
+        # 最近一次调用是否发生了多模态降级（图片被上游拒绝 → 去掉图重发）。
+        # 契约层 ``LLMResult.metadata`` 是 frozen dataclass，端口不能回写请求，
+        # 只能随返回结果一起报；流式则用 ``meta`` 帧带出去。
+        self.last_multimodal_fallback: Dict[str, Any] = {}
         self.service = service or ConfigAwareLLMService()
         self.feature = feature
 
     def complete(self, request: LLMRequest) -> LLMResult:
+        self.last_multimodal_fallback = {}
         messages: List[Dict[str, Any]] = []
         if request.system:
             messages.append({'role': 'system', 'content': request.system})
@@ -204,6 +299,13 @@ class PlatformLLMPort(LLMPort):
             result = self.service.call(**call_kwargs)
             if result.get('success'):
                 break
+            # 第一道自救：上游不吃图片（4xx「不支持 image_url」）时，把图剥掉
+            # 用纯文本重发一次。用户问「图里有什么」至少还能得到「我看不到图，
+            # 但文件名是 xxx」；直接抛错等于对话挂掉。
+            if _looks_like_image_rejected(result) and _has_image_parts(call_kwargs['messages']):
+                fallback = self._fallback_without_images(call_kwargs, result)
+                if fallback is not None:
+                    return fallback
             if not _result_retryable(result) or attempt_no > _MAX_RETRIES:
                 break
             wait = _backoff_seconds(attempt_no - 1)
@@ -218,14 +320,34 @@ class PlatformLLMPort(LLMPort):
                          'attempt': attempt_no,
                          'retryable': _result_retryable(result)},
             )
-        return LLMResult(
-            text=result.get('data') or '',
-            tool_calls=_tool_calls_from_openai(result.get('tool_calls')),
-            model=result.get('model'),
-            tokens_in=(result.get('usage') or {}).get('prompt_tokens'),
-            tokens_out=(result.get('usage') or {}).get('completion_tokens'),
-            finish_reason='tool_calls' if result.get('tool_calls') else 'stop',
-        )
+        return _llm_result_from(result, metadata=self.last_multimodal_fallback)
+
+    # ── 多模态降级 ──────────────────────────────────────────
+    def _fallback_without_images(self, call_kwargs: Dict[str, Any],
+                                 failed: Dict[str, Any]) -> Optional[LLMResult]:
+        """把请求里的多模态段折叠成文本占位，重发一次纯文本请求。
+
+        不重试（这是一次有意的降级，再试同样的请求只会再被拒一遍）；
+        降级结果写进 ``last_multimodal_fallback``，由调用方并进消息 metadata。
+        """
+        text_messages = _strip_image_parts(call_kwargs['messages'])
+        if text_messages is None:
+            return None
+        self.last_multimodal_fallback = {
+            'multimodal_fallback': True,
+            'multimodal_fallback_reason':
+                f'上游不接受图片内容（{str(failed.get("error") or "")[:160]}），已按纯文本重发',
+        }
+        try:
+            result = self.service.call(**{**call_kwargs, 'messages': text_messages})
+        except Exception:  # noqa: BLE001 — 降级请求本身失败，交回正常错误处理
+            self.last_multimodal_fallback = {}
+            return None
+        if not result.get('success'):
+            # 降级仍然失败：回到常规重试/错误路径，由外层决定怎么报。
+            self.last_multimodal_fallback = {}
+            return None
+        return _llm_result_from(result, metadata=self.last_multimodal_fallback)
 
     # ── 流式 ────────────────────────────────────────────────
     def _stream_request(self, request: LLMRequest) -> Dict[str, Any]:
@@ -372,6 +494,19 @@ class PlatformLLMPort(LLMPort):
                     if line.startswith('data:'):
                         data_lines.append(line[5:].lstrip(' '))
 
+    def _relay_frames(self, spec: Dict[str, Any], collected_usage: Dict[str, Any]):
+        """透传上游事件，顺带把 usage 累加进 ``collected_usage``。
+
+        正常路径与多模态降级重放共用一个实现：两处各写一份 for 循环时，
+        新增事件类型（如 reasoning）容易只改一处，导致降级后用量漏记。
+        """
+        for event in self._stream_frames(spec):
+            if event[0] == 'usage':
+                usage = event[1] or {}
+                for k in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
+                    collected_usage[k] = collected_usage.get(k, 0) + int(usage.get(k) or 0)
+            yield event
+
     def stream(self, request: LLMRequest):
         """增量产出事件（形状见契约 ``StreamingLLMPort``）。
 
@@ -403,6 +538,12 @@ class PlatformLLMPort(LLMPort):
                 details={'error_code': 'BUDGET_EXCEEDED'})
 
         spec = self._stream_request(request)
+        # 多模态：首帧之前先降级探路。流已经开始产出字节后再重发会重复输出，
+        # 所以「上游不吃图」必须在第一帧之前判定：先发一个极小的纯文本探测请求？
+        # 不行——那会白花一次模型调用。实际做法是：带图的请求如果在**第一帧之前**
+        # 被 4xx 拒绝（错误码 STREAM_HTTP / 图片被拒），剥掉图重建 spec 重来一次。
+        self.last_multimodal_fallback = {}
+        fallback_applied = False
         # 计量：流式结束后按 usage 落一条 ai_request_logs，与 call() 同口径
         # （预算读的就是这张表；不记账等于流式白嫖）。
         started = time.time()
@@ -410,13 +551,31 @@ class PlatformLLMPort(LLMPort):
         error_text: Optional[str] = None
         try:
             yield ('meta', {'model': spec['model']})
-            for event in self._stream_frames(spec):
-                if event[0] == 'usage':
-                    usage = event[1] or {}
-                    for k in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
-                        collected_usage[k] = collected_usage.get(k, 0) + int(usage.get(k) or 0)
-                # usage 继续透传：包内工具循环要用它填消息的 token 字段
-                yield event
+            produced_before_error = False
+            try:
+                for event in self._relay_frames(spec, collected_usage):
+                    produced_before_error = True
+                    yield event
+            except PersonalAgentError as exc:
+                if (not fallback_applied and not produced_before_error
+                        and _stream_image_rejected(exc)
+                        and _has_image_parts(spec['payload']['messages'])):
+                    text_messages = _strip_image_parts(spec['payload']['messages'])
+                    if text_messages is not None:
+                        fallback_applied = True
+                        self.last_multimodal_fallback = {
+                            'multimodal_fallback': True,
+                            'multimodal_fallback_reason':
+                                f'上游不接受图片内容（{str(exc)[:160]}），已按纯文本重发',
+                        }
+                        spec = {**spec, 'payload': {**spec['payload'],
+                                                    'messages': text_messages}}
+                        # 降级事实要到达外层：工具循环读 meta 帧落进消息 metadata
+                        yield ('meta', dict(self.last_multimodal_fallback))
+                        for event in self._relay_frames(spec, collected_usage):
+                            yield event
+                        return
+                raise
         except BaseException as exc:  # noqa: BLE001 — 中断也要记账
             error_text = str(exc) or type(exc).__name__
             # 记账放 finally（见下）；这里只补错误信息
@@ -474,10 +633,16 @@ class PlatformLLMPort(LLMPort):
         ``services.ai`` 目前只转发 role/content；工具循环需要把
         ``tool_calls`` 与 ``tool_call_id`` 也带上，否则模型看不到自己上次的
         工具请求与结果。这里只做透传，不做改写。
+
+        ``content`` 允许是段数组（多模态：``[{'type':'text'}, {'type':'image_url'}]``），
+        必须原样放行——``content or ''`` 会把空内容吞掉，但非空数组是合法形状。
         """
         out: List[Dict[str, Any]] = []
         for m in messages or ():
-            item = {'role': m.get('role') or 'user', 'content': m.get('content') or ''}
+            content = m.get('content')
+            if not isinstance(content, (str, list)):
+                content = '' if content is None else str(content)
+            item = {'role': m.get('role') or 'user', 'content': content}
             if m.get('tool_calls'):
                 item['tool_calls'] = m['tool_calls']
             if m.get('tool_call_id'):
@@ -666,6 +831,22 @@ _TASK_TOOLS: tuple = (
     ),
 )
 
+# 工具 → 技能开关映射（``profile.settings.skills``）。没列出的注入工具
+# 默认归 ``tasks``；``current_time`` 是纯事实查询，永远可用，显式声明 None。
+_TOOL_SKILLS: dict = {
+    'create_task': 'tasks',
+    'update_task': 'tasks',
+    'get_task': 'tasks',
+    'list_my_tasks': 'tasks',
+    'list_overdue_tasks': 'tasks',
+    'search_tasks': 'tasks',
+    'complete_task': 'tasks',
+    'set_reminder': 'reminders',
+    'list_reminders': 'reminders',
+    'cancel_reminder': 'reminders',
+    'current_time': None,
+}
+
 
 class PlatformToolHost(ToolHost):
     """在默认工具（收件箱/记忆）之上，追加平台动作。"""
@@ -692,7 +873,8 @@ class PlatformToolHost(ToolHost):
                 'set_reminder': self._set_reminder,
                 'list_reminders': self._list_reminders,
                 'cancel_reminder': self._cancel_reminder,
-            })
+            },
+            skill_of=_TOOL_SKILLS)
 
     @property
     def conversation_id(self):
@@ -1152,6 +1334,107 @@ def _enum(value) -> str:
 # 服务门面：契约 / 宿主的粘合
 # ---------------------------------------------------------------------------
 
+# ── 记忆抽取（抽取式沉淀：只记「值得记住的事实」） ────────────────
+
+# 命中这些词才值得花一次小模型调用去抽取：日常寒暄/问答不该沉淀，
+# 「以后/记住/偏好」这类话才是长期有效的事实。
+_MEMORY_HINT_WORDS = ('记住', '记一下', '记得', '以后', '之后都', '今后',
+                      '别再', '不要再', '每次', '一律', '偏好', '我喜欢',
+                      '我不喜欢', '默认', '习惯', '称呼我', '叫我')
+
+_MEMORY_EXTRACT_PROMPT = (
+    '你是记忆抽取器。判断下面这轮对话里有没有**值得长期记住、以后还会用到**的'
+    '事实（用户偏好、规矩、称呼、习惯），有就输出一个 JSON 对象，没有就只输出 '
+    'null。\n'
+    'JSON 字段：kind（只能是 preference/rule/insight/pattern/solution/summary 之'
+    '一）、title（不超过 40 字，概括这条要求）、content（一两句话写清事实本身）、'
+    'confidence（0-100，越明确越高）。\n'
+    '不要编造：对话里没说的事不能写；只是提问/寒暄/一次性的任务安排不算长期事实。\n\n'
+    '【用户】{user}\n【助手】{reply}'
+)
+
+
+def memory_extract_enabled() -> bool:
+    """开关：抽取会给「命中候选词」的对话多一次小模型调用。
+
+    默认开启（不开就没有任何质量治理，记忆库会被整段对话流水灌满）；
+    只有命中 ``_MEMORY_HINT_WORDS`` 的轮次才会真的调用，寒暄/问答不花额度。
+    ``PERSONAL_AGENT_MEMORY_EXTRACT=0``（或 false/off/no）显式关闭。
+    """
+    raw = os.environ.get('PERSONAL_AGENT_MEMORY_EXTRACT')
+    if raw is None:
+        return True
+    return str(raw).strip().lower() not in ('0', 'false', 'off', 'no')
+
+
+def parse_memory_json(text) -> Optional[Dict[str, Any]]:
+    """把抽取器的模型输出解析成 dict；``null``/空/坏 JSON 一律 None。
+
+    小模型即使被要求「只输出 JSON」也常带解释文字或 ```` ```json ```` 围栏，
+    直接 ``json.loads`` 会整轮抽取失败（等于白花一次调用还什么都没记）。
+    """
+    raw = str(text or '').strip()
+    if not raw or raw.lower() == 'null':
+        return None
+    candidates = [raw]
+    fenced = raw.split('```')
+    candidates.extend(part.strip().removeprefix('json').strip()
+                      for part in fenced[1::2])
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _memory_extractor(llm, user_id, profile=None):
+    """构造给契约层 ``send()`` 的抽取器；关闭时返回 None（旧行为）。
+
+    ``settings.skills.memory`` 关闭时同样返回 None：否则用户关掉「记忆」，
+    对话沉淀照样往记忆库写——开关只在读端生效、写端照旧，就不成立。
+    """
+    if not memory_extract_enabled():
+        return None
+    if profile is not None:
+        try:
+            if not chat.resolve_skills(profile).get('memory', True):
+                return None
+        except Exception:  # noqa: BLE001 — 读开关失败不该阻断对话
+            log.debug('personal_agent.memory_extract.skill_lookup_failed', exc_info=True)
+
+    def _extract(turn_text: str, reply_text: str):
+        text = (turn_text or '').strip()
+        if not text:
+            return None
+        # 低成本的候选过滤：没有「长期事实」意味的话不花模型调用。
+        if not any(w in text for w in _MEMORY_HINT_WORDS):
+            return None
+        try:
+            result = llm.service.call(
+                feature='personal_agent_memory_extract',
+                messages=[{'role': 'user', 'content': _MEMORY_EXTRACT_PROMPT.format(
+                    user=_clip(text, 800), reply=_clip(reply_text or '', 800))}],
+                user_id=user_id,
+                use_cache=False,
+                temperature=0.0,
+                max_tokens=300,
+                response_format='json',
+            )
+        except Exception:  # noqa: BLE001 — 抽取是增强，失败即「不记」
+            log.warning('personal_agent.memory_extract.call_failed', exc_info=True)
+            return None
+        if not result.get('success'):
+            return None
+        return parse_memory_json(result.get('data') or '')
+
+    return _extract
+
+
 def service_for(user) -> '_ChatAdapter':
     return _ChatAdapter(user)
 
@@ -1179,8 +1462,27 @@ class _ChatAdapter:
         _, profile = self._profile()
         data = chat.list_conversations(profile, kind=kind, task_id=task_id,
                                        page=page, per_page=per_page)
-        data['items'] = [c.to_dict() for c in data['items']]
+        items = [c.to_dict() for c in data['items']]
+        data['items'] = self._fill_unread(user, items)
         return data
+
+    def _fill_unread(self, user, items):
+        """按会话已读水位补算未读：契约层的 ``Conversation.unread`` 恒为 0。
+
+        主动推送与提醒都落在 ``kind=digest`` 会话里，没有这一步，聊天页
+        永远看不出「助手给我推了几条还没看」。整页一次 SQL 算完，不逐条查库。
+        """
+        if not items:
+            return items
+        try:
+            from api import personal_agent_digest as digest_mod
+            uid = int(getattr(user, 'id', 0) or 0)
+            counts = digest_mod.conversation_unread_map(uid)
+            for item in items:
+                item['unread'] = int(counts.get(int(item.get('id') or 0), 0))
+        except Exception:  # noqa: BLE001 — 角标算不出来不该让列表整个挂掉
+            log.debug('personal_agent.unread_lookup_failed', exc_info=True)
+        return items
 
     def create_conversation(self, user, *, title=None, kind='chat', task_id=None,
                             project_id=None, metadata=None):
@@ -1201,6 +1503,8 @@ class _ChatAdapter:
     # 发言 ---------------------------------------------------------
     def _tool_host(self, owner, profile, turn, with_tools):
         if not with_tools:
+            # 无工具模式没有注入动作，但内置的收件箱/记忆同样受技能开关约束：
+            # 否则「关掉 inbox」在带工具与不带工具两条路径上行为不一致。
             return chat.HostToolHost(profile, owner, extra_tools=())
         # 传可调用对象：动作执行时再解析「当前是哪个会话」（首轮发言会新建会话）
         def _resolve_conv():
@@ -1221,7 +1525,8 @@ class _ChatAdapter:
         owner, profile = self._profile()
         llm = PlatformLLMPort(owner.id)
         host = self._tool_host(owner, profile, turn, with_tools)
-        reply = chat.send(profile, owner, turn, llm=llm, tool_host=host)
+        reply = chat.send(profile, owner, turn, llm=llm, tool_host=host,
+                          memory_extractor=_memory_extractor(llm, owner.id, profile))
         _notify_sse(owner, reply)
         return reply
 
@@ -1233,8 +1538,9 @@ class _ChatAdapter:
         self._llm = llm
         host = self._tool_host(owner, profile, turn, with_tools)
         usage_acc: Dict[str, int] = {}
-        for name, payload in chat.stream_reply(profile, owner, turn, llm=llm,
-                                               tool_host=host):
+        for name, payload in chat.stream_reply(
+                profile, owner, turn, llm=llm, tool_host=host,
+                memory_extractor=_memory_extractor(llm, owner.id, profile)):
             if name == 'usage' and isinstance(payload, dict):
                 for k in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
                     if payload.get(k):

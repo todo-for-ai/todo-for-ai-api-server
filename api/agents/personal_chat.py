@@ -154,6 +154,29 @@ def delete_personal_conversation(conversation_id: int):
         return _error(e)
 
 
+@agents_bp.route('/personal/conversations/<int:conversation_id>/read',
+                 methods=['POST'])
+@unified_auth_required
+def mark_personal_conversation_read(conversation_id: int):
+    """置读：把会话已读水位推到指定消息（缺省 = 该会话最新一条）。
+
+    主动推送/提醒落在 digest 会话里，前端打开会话后调这里清角标；
+    属于别人的会话一律 404（不泄露存在性）。
+    """
+    try:
+        payload = _body()
+        _unknown(payload, {'message_id'})
+        from api import personal_agent_digest as digest_mod
+        result = digest_mod.mark_conversation_read(
+            int(get_current_user().id), conversation_id,
+            message_id=_int_field(payload, 'message_id', required=False))
+        if result is None:
+            return ApiResponse.not_found('conversation not found').to_response()
+        return ApiResponse.success(result, 'Conversation marked read').to_response()
+    except PersonalAgentError as e:
+        return _error(e)
+
+
 @agents_bp.route('/personal/conversations/<int:conversation_id>/messages',
                  methods=['GET'])
 @unified_auth_required
@@ -182,6 +205,7 @@ def _parse_turn(payload):
     attachments = payload.get('attachments') or []
     if not isinstance(attachments, list):
         raise PersonalAgentError('attachments must be an array')
+    attachments = _hydrate_attachment_refs(attachments)
     meta = payload.get('metadata') or {}
     if not isinstance(meta, dict):
         raise PersonalAgentError('metadata must be an object')
@@ -193,6 +217,31 @@ def _parse_turn(payload):
         attachments=attachments,
         metadata=meta,
     )
+
+
+def _hydrate_attachment_refs(attachments):
+    """把上传得到的 ``{type:file_ref|image, id}`` 补成带正文的契约附件。
+
+    客户端只传 ``id``：正文必须由服务器从自己的库里读，不能让客户端用
+    ``text_excerpt`` 伪造一段「文件内容」。不属于本人的 id 静默跳过（与契约
+    「一条坏引用不该打掉整轮对话」的口径一致）。其余旧形状原样透传。
+    """
+    if not attachments:
+        return attachments
+    from api.personal_agent_attachments import resolve_ref_for_chat
+    user = get_current_user()
+    out = []
+    for raw in attachments:
+        kind = ''
+        if isinstance(raw, dict):
+            kind = str(raw.get('type') or raw.get('kind') or '').strip().lower()
+        if kind in ('file_ref', 'image') and isinstance(raw, dict):
+            resolved = resolve_ref_for_chat(getattr(user, 'id', 0), raw)
+            if resolved is not None:
+                out.append({k: v for k, v in resolved.items() if k != 'kind'})
+            continue
+        out.append(raw)
+    return out
 
 
 @agents_bp.route('/personal/chat', methods=['POST'])

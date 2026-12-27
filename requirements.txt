@@ -13,6 +13,9 @@ PyMySQL==1.1.0
 # 工具库
 python-dotenv==1.0.0
 redis==5.0.1
+# 个人代理附件：PDF 正文抽取（pypdf）。缺失时上传仍成功（只是 text_excerpt 为空，
+# 模型会被告知「未能抽取正文」），所以这是可选依赖，由代码 try/import 兜底。
+pypdf>=5.0.0
 
 # HTTP 客户端
 requests==2.31.0
@@ -64,7 +67,7 @@ PyYAML>=6.0
 # git+https 在 Docker 构建里没有凭据会失败。wheel 由该仓库 v0.2.1 构建：
 #   python3 -m pip wheel --no-deps -w vendor /path/to/personal-agent-backend
 # 升级流程：在 personal-agent-backend 打 tag → 重建 wheel 覆盖 vendor/ → 同步版本号。
-./vendor/personal_agent-0.3.0-py3-none-any.whl
+./vendor/personal_agent-0.3.2-py3-none-any.whl
 # 相对路径由 pip 相对 requirements.txt 解析。若构建环境能带私有仓库凭据
 # （例如 git config url."https://x-access-token:${TOKEN}@github.com/".insteadOf），
 # 可改回：personal-agent @ git+https://github.com/todo-for-ai/personal-agent-backend.git@v0.2.1

@@ -404,6 +404,186 @@ def start(app=None) -> bool:
     return True
 
 
+# ── 推送历史与已读水位 ────────────────────────────────────────────
+# 「主动推送」不该是黑箱：用户要能回看「它什么时候推过什么、我读了没」。
+# digest 与提醒都存在同一张消息表里，靠 payload 标记区分：
+#   - digest：payload.digest_signature + digest_items（摘要签名用于去重）
+#   - 提醒：payload.reminder_fired（到点必须出现，不受 digest 去重约束）
+
+PUSH_HISTORY_SCAN_FACTOR = 5     # 扫描窗口 = limit * 5，跳过不含推送标记的消息
+PUSH_HISTORY_MAX = 100
+
+
+def _utc_iso(value):
+    """库里的时间以 UTC 存（``datetime.utcnow``），前端要带 Z 才能按当地时区还原。"""
+    if value is None:
+        return None
+    text = value.isoformat()
+    return text if text.endswith(('Z', '+00:00')) else text + 'Z'
+
+
+def _summary_of_digest(payload: dict) -> str:
+    items = payload.get('digest_items')
+    if isinstance(items, list):
+        titles = [str(i.get('title') or '').strip() for i in items
+                  if isinstance(i, dict)]
+        joined = '、'.join(t for t in titles if t)
+        if joined:
+            return joined[:200]
+    return ''
+
+
+def push_history(user_id: int, limit: int = 20) -> dict:
+    """最近 N 条主动推送（digest 日报 + 到点提醒），**只返回该用户自己的**。
+
+    每条形如：``{id, kind, conversation_id, created_at, summary, signature, read}``；
+    ``read`` 由会话的已读水位（``last_read_message_id``）推出。返回里另带
+    ``unread``（扫描窗口内未读总数），前端可据此做角标。
+    """
+    from models import PersonalAgentChatMessage, PersonalAgentConversation
+
+    try:
+        asked = int(limit) if limit is not None else 20
+    except (TypeError, ValueError):
+        asked = 20
+    wanted = max(1, min(asked, PUSH_HISTORY_MAX))
+    uid = int(user_id)
+
+    watermarks = {
+        row.id: row.last_read_message_id
+        for row in (PersonalAgentConversation.query
+                    .filter(PersonalAgentConversation.user_id == uid)
+                    .all())
+    }
+    rows = (PersonalAgentChatMessage.query
+            .filter(PersonalAgentChatMessage.user_id == uid,
+                    PersonalAgentChatMessage.role == 'assistant',
+                    PersonalAgentChatMessage.payload.isnot(None))
+            .order_by(PersonalAgentChatMessage.id.desc())
+            .limit(wanted * PUSH_HISTORY_SCAN_FACTOR)
+            .all())
+    items = []
+    unread = 0
+    for row in rows:
+        payload = row.payload if isinstance(row.payload, dict) else {}
+        signature = payload.get('digest_signature')
+        is_reminder = bool(payload.get('reminder_fired'))
+        if not signature and not is_reminder:
+            continue
+        mark = watermarks.get(row.conversation_id)
+        read = mark is not None and int(row.id) <= int(mark)
+        if not read:
+            unread += 1
+        if len(items) >= wanted:
+            continue          # 继续扫只为了把 unread 数准
+        summary = _summary_of_digest(payload) if signature else ''
+        if not summary:
+            summary = (row.content or '').strip()
+        items.append({
+            'id': int(row.id),
+            'kind': 'reminder' if is_reminder else 'digest',
+            'conversation_id': row.conversation_id,
+            'created_at': _utc_iso(row.created_at),
+            'summary': summary[:200],
+            'signature': signature or None,
+            'read': read,
+        })
+    return {'items': items, 'total': len(items), 'unread': unread}
+
+
+def mark_conversation_read(user_id: int, conversation_id: int,
+                           message_id=None) -> dict | None:
+    """把会话已读水位推到 ``message_id``（缺省 = 该会话当前最新一条）。
+
+    返回 ``{conversation_id, last_read_message_id, unread}``；会话不属于该用户
+    时返回 ``None``（路由层转 404，不泄露他人会话是否存在）。
+
+    ``message_id`` 只认**该会话里真实存在**的消息：随便传一个更大的数会把
+    水位越过尚未产生的消息，之后再来的消息就永远算「已读」。
+    """
+    from models import db, PersonalAgentChatMessage, PersonalAgentConversation
+
+    uid = int(user_id)
+    conv = (PersonalAgentConversation.query
+            .filter(PersonalAgentConversation.id == int(conversation_id),
+                    PersonalAgentConversation.user_id == uid)
+            .first())
+    if conv is None:
+        return None
+    target = None
+    if message_id is not None:
+        try:
+            target = int(message_id)
+        except (TypeError, ValueError):
+            target = None
+    if target is not None:
+        # 越界 / 别的会话的消息一律不认，退回「推到最新」
+        exists = (PersonalAgentChatMessage.query
+                  .filter(PersonalAgentChatMessage.id == target,
+                          PersonalAgentChatMessage.conversation_id == conv.id)
+                  .with_entities(PersonalAgentChatMessage.id).first())
+        if exists is None:
+            target = None
+    if target is None:
+        latest = (PersonalAgentChatMessage.query
+                  .filter(PersonalAgentChatMessage.conversation_id == conv.id)
+                  .order_by(PersonalAgentChatMessage.id.desc())
+                  .with_entities(PersonalAgentChatMessage.id).first())
+        target = int(latest[0]) if latest else 0
+    current = conv.last_read_message_id or 0
+    conv.last_read_message_id = max(int(target), int(current))
+    db.session.commit()
+    return {'conversation_id': conv.id,
+            'last_read_message_id': conv.last_read_message_id,
+            'unread': conversation_unread(conv.id, conv.last_read_message_id)}
+
+
+def conversation_unread(conversation_id: int, last_read_message_id=None) -> int:
+    """单会话在已读水位之后**由助手产生**的消息数（角标与置读回执共用一处口径）。
+
+    只数 ``role='assistant'``：用户自己发的话不该被算成「助手推给我还没看的东西」。
+    """
+    from models import PersonalAgentChatMessage
+
+    query = (PersonalAgentChatMessage.query
+             .filter(PersonalAgentChatMessage.conversation_id == int(conversation_id),
+                     PersonalAgentChatMessage.role == 'assistant'))
+    if last_read_message_id:
+        query = query.filter(PersonalAgentChatMessage.id > int(last_read_message_id))
+    return query.count()
+
+
+def conversation_unread_map(user_id: int) -> dict:
+    """该用户所有会话的未读数 ``{conversation_id: unread}``，**一条 SQL** 算完。
+
+    会话列表每页 50 条，逐条 ``count()`` 就是 50 次往返；这里让助手消息 JOIN
+    会话，只数水位之后的那些（水位为空 = 从未读过 = 全算）。
+    """
+    from sqlalchemy import func, or_
+
+    from models import PersonalAgentChatMessage, PersonalAgentConversation
+
+    rows = (PersonalAgentChatMessage.query
+            .join(PersonalAgentConversation,
+                  PersonalAgentConversation.id
+                  == PersonalAgentChatMessage.conversation_id)
+            .filter(PersonalAgentConversation.user_id == int(user_id),
+                    PersonalAgentChatMessage.role == 'assistant',
+                    or_(PersonalAgentConversation.last_read_message_id.is_(None),
+                        PersonalAgentChatMessage.id
+                        > PersonalAgentConversation.last_read_message_id))
+            .with_entities(PersonalAgentChatMessage.conversation_id.label('cid'),
+                           func.count(PersonalAgentChatMessage.id).label('n'))
+            .group_by(PersonalAgentChatMessage.conversation_id)
+            .all())
+    return {int(row.cid): int(row.n) for row in rows}
+
+
+def unread_count(user_id: int) -> int:
+    """该用户所有会话里、水位之后的助手消息总数（会话列表角标用）。"""
+    return sum(conversation_unread_map(user_id).values())
+
+
 def stop() -> None:
     if _state['stop'] is not None:
         _state['stop'].set()
@@ -417,14 +597,19 @@ def is_running() -> bool:
 __all__ = [
     'DEFAULT_INTERVAL_MINUTES',
     'DEFAULT_PUSH_ENABLED',
+    'conversation_unread',
+    'conversation_unread_map',
     'default_interval_minutes',
     'fire_due_reminders',
     'is_running',
     'last_digest_at',
     'last_push_at',
+    'mark_conversation_read',
     'normalize_push_settings',
+    'push_history',
     'push_settings',
     'run_once',
     'start',
     'stop',
+    'unread_count',
 ]
