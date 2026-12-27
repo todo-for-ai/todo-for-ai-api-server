@@ -230,7 +230,7 @@ def test_extractor_tolerates_fenced_json(client, db_session, monkeypatch):
 
 # ── #2 抽取抛异常 → 回落旧路径，对话不失败 ───────────────────────
 
-def _raising_extractor(llm, user_id):
+def _raising_extractor(llm, user_id, profile=None):
     def _boom(turn_text, reply_text):
         raise RuntimeError('extractor crashed')
     return _boom
