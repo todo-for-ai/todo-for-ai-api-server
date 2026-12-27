@@ -118,8 +118,8 @@ def update_my_personal_agent():
         if own is not None:
             return own
         if 'settings' in payload:
-            from api.personal_agent_digest import normalize_push_settings
-            cleaned, err = normalize_push_settings(payload.get('settings'))
+            from api.personal_agent_settings import normalize_agent_settings
+            cleaned, err = normalize_agent_settings(payload.get('settings'))
             if err:
                 return ApiResponse.error(err, 400).to_response()
             payload = dict(payload)
