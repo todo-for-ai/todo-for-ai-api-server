@@ -497,6 +497,9 @@ def mark_conversation_read(user_id: int, conversation_id: int,
 
     返回 ``{conversation_id, last_read_message_id, unread}``；会话不属于该用户
     时返回 ``None``（路由层转 404，不泄露他人会话是否存在）。
+
+    ``message_id`` 只认**该会话里真实存在**的消息：随便传一个更大的数会把
+    水位越过尚未产生的消息，之后再来的消息就永远算「已读」。
     """
     from models import db, PersonalAgentChatMessage, PersonalAgentConversation
 
@@ -507,19 +510,26 @@ def mark_conversation_read(user_id: int, conversation_id: int,
             .first())
     if conv is None:
         return None
+    target = None
     if message_id is not None:
         try:
             target = int(message_id)
         except (TypeError, ValueError):
             target = None
-    else:
-        target = None
+    if target is not None:
+        # 越界 / 别的会话的消息一律不认，退回「推到最新」
+        exists = (PersonalAgentChatMessage.query
+                  .filter(PersonalAgentChatMessage.id == target,
+                          PersonalAgentChatMessage.conversation_id == conv.id)
+                  .with_entities(PersonalAgentChatMessage.id).first())
+        if exists is None:
+            target = None
     if target is None:
         latest = (PersonalAgentChatMessage.query
                   .filter(PersonalAgentChatMessage.conversation_id == conv.id)
                   .order_by(PersonalAgentChatMessage.id.desc())
-                  .first())
-        target = int(latest.id) if latest else 0
+                  .with_entities(PersonalAgentChatMessage.id).first())
+        target = int(latest[0]) if latest else 0
     current = conv.last_read_message_id or 0
     conv.last_read_message_id = max(int(target), int(current))
     db.session.commit()
@@ -529,7 +539,10 @@ def mark_conversation_read(user_id: int, conversation_id: int,
 
 
 def conversation_unread(conversation_id: int, last_read_message_id=None) -> int:
-    """单会话在已读水位之后的助手消息数（列表角标与置读回执共用一处口径）。"""
+    """单会话在已读水位之后**由助手产生**的消息数（角标与置读回执共用一处口径）。
+
+    只数 ``role='assistant'``：用户自己发的话不该被算成「助手推给我还没看的东西」。
+    """
     from models import PersonalAgentChatMessage
 
     query = (PersonalAgentChatMessage.query
@@ -540,17 +553,35 @@ def conversation_unread(conversation_id: int, last_read_message_id=None) -> int:
     return query.count()
 
 
+def conversation_unread_map(user_id: int) -> dict:
+    """该用户所有会话的未读数 ``{conversation_id: unread}``，**一条 SQL** 算完。
+
+    会话列表每页 50 条，逐条 ``count()`` 就是 50 次往返；这里让助手消息 JOIN
+    会话，只数水位之后的那些（水位为空 = 从未读过 = 全算）。
+    """
+    from sqlalchemy import func, or_
+
+    from models import PersonalAgentChatMessage, PersonalAgentConversation
+
+    rows = (PersonalAgentChatMessage.query
+            .join(PersonalAgentConversation,
+                  PersonalAgentConversation.id
+                  == PersonalAgentChatMessage.conversation_id)
+            .filter(PersonalAgentConversation.user_id == int(user_id),
+                    PersonalAgentChatMessage.role == 'assistant',
+                    or_(PersonalAgentConversation.last_read_message_id.is_(None),
+                        PersonalAgentChatMessage.id
+                        > PersonalAgentConversation.last_read_message_id))
+            .with_entities(PersonalAgentChatMessage.conversation_id.label('cid'),
+                           func.count(PersonalAgentChatMessage.id).label('n'))
+            .group_by(PersonalAgentChatMessage.conversation_id)
+            .all())
+    return {int(row.cid): int(row.n) for row in rows}
+
+
 def unread_count(user_id: int) -> int:
     """该用户所有会话里、水位之后的助手消息总数（会话列表角标用）。"""
-    from models import PersonalAgentConversation
-
-    total = 0
-    convs = (PersonalAgentConversation.query
-             .filter(PersonalAgentConversation.user_id == int(user_id))
-             .all())
-    for conv in convs:
-        total += conversation_unread(conv.id, conv.last_read_message_id)
-    return total
+    return sum(conversation_unread_map(user_id).values())
 
 
 def stop() -> None:
@@ -565,8 +596,9 @@ def is_running() -> bool:
 
 __all__ = [
     'DEFAULT_INTERVAL_MINUTES',
-    'conversation_unread',
     'DEFAULT_PUSH_ENABLED',
+    'conversation_unread',
+    'conversation_unread_map',
     'default_interval_minutes',
     'fire_due_reminders',
     'is_running',

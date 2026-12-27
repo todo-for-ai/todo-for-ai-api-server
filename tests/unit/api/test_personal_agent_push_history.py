@@ -258,6 +258,76 @@ def _profile_pair(db_session, user):
     return owner, profile
 
 
+def test_read_ignores_message_from_another_conversation(client, db_session,
+                                                       digest_module,
+                                                       monkeypatch):
+    """置读只认本会话里真实存在的消息 id。
+
+    传一个更大会话的消息 id（甚至不存在的 id）若不校验，水位会越过尚未产生的
+    消息，之后真到的推送就永远算「已读」——用户再也看不到角标。
+    """
+    user = _make_user(db_session)
+    _make_org(db_session, user)
+    profile = _provision(client, user)
+    from personal_agent.platform import chat_service as chat
+    _, prof = _profile_pair(db_session, user)
+    conv_a = client.post(f"{BASE_URL}/agents/personal/conversations",
+                         json={"title": "A", "kind": "digest"},
+                         headers=_headers(user)).get_json()['data']
+    conv_b = client.post(f"{BASE_URL}/agents/personal/conversations",
+                         json={"title": "B", "kind": "digest"},
+                         headers=_headers(user)).get_json()['data']
+    chat._append_message(prof, chat.get_conversation(conv_a['id']), role='assistant',
+                         content='A 的提醒', status='done',
+                         metadata={'reminder_fired': True})
+    # B 里塞一条更大的 id（B 后建，消息 id 必然大于 A）
+    chat._append_message(prof, chat.get_conversation(conv_b['id']), role='assistant',
+                         content='B 的提醒', status='done',
+                         metadata={'reminder_fired': True})
+    from models import PersonalAgentChatMessage
+    msg_b = (PersonalAgentChatMessage.query
+             .filter_by(conversation_id=conv_b['id'], role='assistant')
+             .order_by(PersonalAgentChatMessage.id.desc()).first())
+
+    resp = client.post(
+        f"{BASE_URL}/agents/personal/conversations/{conv_a['id']}/read",
+        json={"message_id": int(msg_b.id)}, headers=_headers(user))
+    assert resp.status_code == 200, resp.get_json()
+    data = resp.get_json()['data']
+    # 越界 id 不被采纳 → 水位最多推到 A 自己最新一条，A 的 1 条算已读
+    assert data['unread'] == 0
+    a_row = chat.get_conversation(conv_a['id'])
+    assert int(a_row.last_read_message_id or 0) < int(msg_b.id)
+
+    # 之后往 A 再推一条：新消息必须仍算未读（水位没被顶到未来）
+    chat._append_message(prof, chat.get_conversation(conv_a['id']), role='assistant',
+                         content='A 的第二条提醒', status='done',
+                         metadata={'reminder_fired': True})
+    items = client.get(f"{BASE_URL}/agents/personal/conversations",
+                       headers=_headers(user)).get_json()['data']['items']
+    by_id = {item['id']: item for item in items}
+    assert by_id[conv_a['id']]['unread'] == 1
+
+
+def test_own_user_messages_never_count_as_unread(client, db_session,
+                                                 digest_module, monkeypatch):
+    """用户自己发的话不算「助手推给我还没看」——角标只数 assistant。"""
+    user = _make_user(db_session)
+    _make_org(db_session, user)
+    _provision(client, user)
+    conv = client.post(f"{BASE_URL}/agents/personal/conversations",
+                       json={"title": "闲聊"}, headers=_headers(user)
+                       ).get_json()['data']
+    from personal_agent.platform import chat_service as chat
+    _, prof = _profile_pair(db_session, user)
+    chat._append_message(prof, chat.get_conversation(conv['id']),
+                         role='user', content='我自己说的', status='done')
+    items = client.get(f"{BASE_URL}/agents/personal/conversations",
+                       headers=_headers(user)).get_json()['data']['items']
+    by_id = {item['id']: item for item in items}
+    assert by_id[conv['id']]['unread'] == 0
+
+
 # ── #3 limit 收敛与跨用户置读 404 ─────────────────────────────────
 
 def test_history_limit_is_clamped(client, db_session, digest_module,
