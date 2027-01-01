@@ -58,12 +58,9 @@ def delegate_task(task_id):
     db.session.add(log)
     db.session.commit()
 
-    # Trigger auto-assignment pipeline for the delegated agent
-    try:
-        from services.agent_runtime_controller import AgentRuntimeController
-        AgentRuntimeController.auto_assign_task(task)
-    except Exception:
-        pass  # Don't block delegation if auto-assign fails
+    # Trigger auto-assignment pipeline for the delegated agent（门面自身不抛异常）
+    from services.auto_run_dispatch import dispatch_auto_run
+    dispatch_auto_run(task, source='api:delegation')
 
     # Push task to agent via WebSocket
     try:

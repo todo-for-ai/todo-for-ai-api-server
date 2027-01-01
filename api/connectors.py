@@ -204,6 +204,10 @@ def lark_ingest(workspace_id: int):
     except ValueError as e:
         return ApiResponse.error(str(e), 400).to_response()
     db.session.commit()
+    if result.get('action') == 'task' and result.get('created'):
+        from services.auto_run_dispatch import dispatch_auto_run_by_id
+        result['auto_run'] = {'dispatched': dispatch_auto_run_by_id(
+            result.get('task_id'), source='connector:lark')}
 
     if result.get('action') == 'challenge':
         return ApiResponse.success(data={'challenge': result.get('challenge')},
@@ -258,6 +262,10 @@ def wecom_ingest(workspace_id: int):
     except ValueError as e:
         return ApiResponse.error(str(e), 400).to_response()
     db.session.commit()
+    if processed.get('action') == 'task' and processed.get('created'):
+        from services.auto_run_dispatch import dispatch_auto_run_by_id
+        processed['auto_run'] = {'dispatched': dispatch_auto_run_by_id(
+            processed.get('task_id'), source='connector:wecom')}
     return ApiResponse.success(data=processed, message='Ingest processed').to_response()
 
 
@@ -286,4 +294,9 @@ def generic_ingest(workspace_id: int):
     except ValueError as e:
         return ApiResponse.error(str(e), 400).to_response()
     db.session.commit()
+    # generic/lark/wecom 的 ingest 函数自己不做 commit（提交由本路由负责，
+    # 与 issue 类 connector 在 ingest 内提交不同），因此派发也放在 commit 之后。
+    from services.auto_run_dispatch import dispatch_auto_run_by_id
+    result['auto_run'] = {'dispatched': dispatch_auto_run_by_id(
+        result.get('task_id'), source='connector:generic')} if result.get('created') else {'dispatched': False}
     return ApiResponse.success(data=result, message='Ingest processed').to_response()

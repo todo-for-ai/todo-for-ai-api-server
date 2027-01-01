@@ -432,8 +432,8 @@ def create_task():
             pass
 
         if task.is_ai_task:
-            from services.agent_runtime_controller import AgentRuntimeController
-            AgentRuntimeController.auto_assign_task(task)
+            from services.auto_run_dispatch import dispatch_auto_run
+            dispatch_auto_run(task, source='api:create_task')
 
         enqueue_pending_deliveries_for_events(queued_notification_event_ids)
         push_in_app_notifications(created_in_app_notifications)

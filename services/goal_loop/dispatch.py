@@ -282,7 +282,7 @@ def auto_assign(task, agent: Agent = None):
         if agent is not None:
             assign_task_to_agent(task, agent)
         else:
-            from services.agent_runtime_controller import AgentRuntimeController
-            AgentRuntimeController.auto_assign_task(task)
+            from services.auto_run_dispatch import dispatch_auto_run
+            dispatch_auto_run(task, source='goal_loop')
     except Exception:  # noqa: BLE001
         db.session.rollback()
