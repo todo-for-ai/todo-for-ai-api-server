@@ -220,6 +220,81 @@ def test_offline_agent_is_not_assigned(client, auth_headers, db_session):
     assert attempts == [] and leases == []
 
 
+# ──────────────────── connector 入站路径（通用 Webhook） ────────────────────
+
+GENERIC_TOKEN = "e2e-generic-token"
+# 测试用的固定 Fernet key（与 test_connectors_auto_run.py 同一值，只为加密
+# connector secret 用；不是任何环境的真实凭据）。
+TEST_ENCRYPTION_KEY = "uCuDTIUbpnE0Z47hrUqyNY8w7SjtIwKxnvZTduXeN30="
+
+
+@pytest.fixture(autouse=True)
+def _encryption_key(monkeypatch):
+    monkeypatch.setenv("SECRET_ENCRYPTION_KEY", TEST_ENCRYPTION_KEY)
+
+
+def _enable_generic(client, headers, org_id, project_id, secret=GENERIC_TOKEN):
+    resp = client.put(
+        f"{BASE_URL}/workspaces/{org_id}/connectors/generic",
+        json={"enabled": True, "secret": secret, "default_project_id": project_id},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+
+
+def _generic_ingest(client, org_id, title, token=GENERIC_TOKEN, request_id=None):
+    body = {"title": title}
+    hdrs = {"X-Todo4AI-Token": token}
+    if request_id:
+        hdrs["X-Request-ID"] = request_id
+    resp = client.post(f"{BASE_URL}/connectors/generic/{org_id}/ingest",
+                       json=body, headers=hdrs)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    return _data(resp)
+
+
+def test_connector_ingest_triggers_auto_run_when_enabled(client, auth_headers, db_session):
+    """connector 入站建的任务（非 REST 建任务路径）同样触发自动派发。"""
+    headers = auth_headers
+    org = _create_org(client, headers)
+    project = _create_project(client, headers, org["id"])
+    agent = _create_agent(client, headers, org["id"])
+    _set_auto_run(client, headers, org["id"], agent["id"], True)
+    _enable_generic(client, headers, org["id"], project["id"])
+
+    result = _generic_ingest(client, org["id"], _unique("from-generic"))
+    assert result["created"] is True
+    assert result["auto_run"]["dispatched"] is True, result
+
+    task_id = result["task_id"]
+    from models import Task, TaskStatus
+    task = db_session.get(Task, task_id)
+    assert task.status == TaskStatus.IN_PROGRESS, task.status
+    attempts, leases = _attempts_and_leases(task_id)
+    assert len(attempts) == 1 and len(leases) == 1
+    assert leases[0].agent_id == agent["id"] and leases[0].active is True
+
+
+def test_connector_ingest_stays_todo_when_auto_run_disabled(client, auth_headers, db_session):
+    """开关关闭时 connector 入站建的任务留在 TODO，不建租约。"""
+    headers = auth_headers
+    org = _create_org(client, headers)
+    project = _create_project(client, headers, org["id"])
+    agent = _create_agent(client, headers, org["id"])
+    _set_auto_run(client, headers, org["id"], agent["id"], False)
+    _enable_generic(client, headers, org["id"], project["id"])
+
+    result = _generic_ingest(client, org["id"], _unique("from-generic-off"))
+    assert result["created"] is True
+    assert result["auto_run"]["dispatched"] is False, result
+
+    from models import Task, TaskStatus
+    task = db_session.get(Task, result["task_id"])
+    assert task.status == TaskStatus.TODO, task.status
+    attempts, leases = _attempts_and_leases(result["task_id"])
+    assert attempts == [] and leases == []
+
+
 def test_non_ai_task_is_never_auto_assigned(client, auth_headers):
     """普通（非 AI）任务不进自动派发，即使开关开着。"""
     headers = auth_headers

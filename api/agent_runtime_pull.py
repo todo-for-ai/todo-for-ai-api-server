@@ -176,6 +176,88 @@ def _resolve_accessible_project_ids(agent):
     return None
 
 
+AUTO_RUN_DISABLED_REASON = 'auto_run_disabled'
+AUTO_RUN_DISABLED_HINT = (
+    '该 Agent 的「自动干活」已关闭：平台不会主动把新出现的 todo 派给它。'
+    '在 Agent 运行配置里打开 auto_run_enabled 即可恢复自动领取；'
+    '人工委派 / 编排显式指派给它的任务不受影响。'
+)
+
+
+def _record_pull_blocked(agent, gate, detail=None, task_id=None):
+    """把 pull 路径上一次阻断写成持久化活动事件（节流、永不抛）。
+
+    runtime 每几秒轮询一次 /agent/tasks/pull，被挡下的原因以前只有日志；
+    这里落库后 overview 接口才能回答「开了自动干活为什么没干活」。
+    """
+    try:
+        from services.auto_run_block_log import record_dispatch_blocked
+        record_dispatch_blocked(
+            workspace_id=getattr(agent, 'workspace_id', None),
+            agent_id=getattr(agent, 'id', None),
+            gate=gate,
+            task_id=task_id,
+            detail=detail,
+        )
+    except Exception:  # noqa: BLE001 — 观测记录不得影响领取
+        pass
+
+
+def _is_explicitly_assigned_to_agent(task, agent_id):
+    """任务是否被人/编排显式指派给这只 Agent（task.assignees 里的 agent 引用）。
+
+    自动干活的开关是「新出现的 todo 我是否主动抢」的意愿声明，不是「派给我的活
+    我也不接」的开关：人工委派（POST /tasks/<id>/delegate）与编排指定执行者写进
+    assignees 之后，关掉开关的 Agent 仍应通过 pull 拿到属于自己的任务，否则
+    「关掉自动干活 → 人工派活也收不到」会成为反直觉的黑洞。
+    """
+    try:
+        want = int(agent_id)
+    except (TypeError, ValueError):
+        return False
+    for ref in (task.assignees or []):
+        if not isinstance(ref, dict):
+            continue
+        if str(ref.get('type') or '').strip().lower() != 'agent':
+            continue
+        try:
+            if int(ref.get('id')) == want:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _tasks_with_attempt_history(task_ids):
+    """这批任务里有过 AgentTaskAttempt 记录的 task_id 集合（含已非活跃的）。
+
+    「有过 attempt」等于「这活已经进过某只 Agent 的手」：开关关闭只拦**新出现**
+    的 todo，不拦续跑（租约过期后重新领回）——否则关掉开关会把在途工作也冻死。
+    """
+    if not task_ids:
+        return set()
+    rows = (
+        db.session.query(AgentTaskAttempt.task_id)
+        .filter(AgentTaskAttempt.task_id.in_(list(task_ids)))
+        .distinct()
+        .all()
+    )
+    return {int(r[0]) for r in rows}
+
+
+def _auto_run_pass(task, agent, attempted_ids=None):
+    """意愿门单任务判定：这只 Agent 现在该不该主动领这个任务。
+
+    开关打开恒为 True。关闭时放行两类：有 attempt 历史的续跑任务、assignees
+    显式指派给本 Agent 的任务；其余「新出现的 todo」不主动抢。
+    """
+    if bool(getattr(agent, 'auto_run_enabled', False)):
+        return True
+    if int(task.id) in (attempted_ids or ()):
+        return True
+    return _is_explicitly_assigned_to_agent(task, agent.id)
+
+
 # 依赖门（dependency gate）：阻塞者到达任一终态即视为依赖解除。
 # 语义取「排序约束」而非「价值前提」——任务图（如 epic 展开的目标任务图）
 # 只用 blocked_by 保证先后序；阻塞者被取消后是否连带取消下游由规划者/人裁决，
@@ -503,6 +585,14 @@ def _fetch_next_task(agent):
     if not candidates:
         return None, 0, placement_report
 
+    # 自动干活意愿门的已知放行集合：有 attempt 历史的续跑任务才需要查库，开关
+    # 打开时不必查（下面 _auto_run_pass 恒真）。
+    attempted_ids = (
+        set() if bool(getattr(agent, 'auto_run_enabled', False))
+        else _tasks_with_attempt_history([t.id for t in candidates])
+    )
+    auto_run_skipped = 0
+
     for task in candidates:
         active_lease = AgentTaskLease.query.filter(
             AgentTaskLease.task_id == task.id,
@@ -521,8 +611,18 @@ def _fetch_next_task(agent):
         if _unsatisfied_blocker_ids(task):
             blocked_skipped += 1
             continue
+        # 自动干活意愿门放在最后：先排除「事实上派不出去」的候选（活跃租约 /
+        # 超支 / 依赖未解除），剩下的才可能是「关着开关所以没抢」。否则把依赖
+        # 或预算挡下的任务算成「因开关关闭而跳过」，会给出错误的阻断提示。
+        # 这里是「意愿」判断而不是「能不能」——开关关闭只拦新出现的 todo，
+        # 已进过某只 Agent 手的续跑、显式指派给本 Agent 的任务仍要放行。
+        if not _auto_run_pass(task, agent, attempted_ids):
+            auto_run_skipped += 1
+            continue
+        placement_report = {**placement_report, 'auto_run_skipped': auto_run_skipped}
         return task, blocked_skipped, placement_report
 
+    placement_report = {**placement_report, 'auto_run_skipped': auto_run_skipped}
     return None, blocked_skipped, placement_report
 
 
@@ -562,6 +662,9 @@ def pull_tasks():
     schedule = agent.working_schedule or {}
     evaluation = evaluate_working_window(schedule)
     if not evaluation['in_window']:
+        _record_pull_blocked(agent, 'working_window', {
+            'next_window_at': evaluation.get('next_window_at'),
+        })
         return ApiResponse.success(
             {
                 'agent_profile': _build_agent_profile(agent),
@@ -579,6 +682,10 @@ def pull_tasks():
     #    Agent 不再领取新任务（已在岗者不受影响，可继续领）──
     capacity = check_dispatch_capacity(int(agent.workspace_id), int(agent.id))
     if not capacity['allowed']:
+        _record_pull_blocked(agent, 'capacity', {
+            'active_agents': capacity['active_agents'],
+            'limit': capacity['limit'],
+        })
         return ApiResponse.success(
             {
                 'agent_profile': _build_agent_profile(agent),
@@ -597,6 +704,7 @@ def pull_tasks():
     from services.quota_guard import has_pending_quota_block
 
     if has_pending_quota_block(agent.id):
+        _record_pull_blocked(agent, 'quota_blocked')
         return ApiResponse.success(
             {
                 'agent_profile': _build_agent_profile(agent),
@@ -632,6 +740,9 @@ def pull_tasks():
             }
 
     if budget_block:
+        _record_pull_blocked(agent, 'budget', {
+            'violations': len(budget_block.get('violations') or []),
+        }, task_id=budget_block.get('task_id'))
         return ApiResponse.success(
             {
                 'agent_profile': _build_agent_profile(agent),
@@ -639,6 +750,41 @@ def pull_tasks():
                 'budget_block': budget_block,
             },
             'Task dispatch blocked by budget',
+        ).to_response()
+
+    # ── 自动干活意愿门：开关关闭的 Agent 不主动领单，但续跑与显式指派放行 ──
+    # 放在预算门之后，是为了让「有钱但没意愿」的 Agent 优先看到预算问题（金额
+    # 类阻断比意愿更紧急）。开关只表达「新出现的 todo 是否主动抢」：已经进过
+    # attempt 的续跑任务、人工委派或编排显式指派到它名下的任务已在
+    # _fetch_next_task 的候选过滤里被放行（所以 next_task 非空即意味着「有属于
+    # 它的活」，不受此处阻断）；只有「确实有候选被意愿门挡下、且没有剩下可派
+    # 任务」时才显式告知原因，避免把依赖/放置门挡下的空手而归错报成开关问题。
+    if (
+        not bool(agent.auto_run_enabled)
+        and next_task is None
+        and (placement_report.get('auto_run_skipped') or 0) > 0
+    ):
+        _record_pull_blocked(agent, AUTO_RUN_DISABLED_REASON, {
+            'skipped_new_todos': placement_report.get('auto_run_skipped') or 0,
+        })
+        block_data = {
+            'agent_profile': _build_agent_profile(agent),
+            'tasks': [],
+            'auto_run': {
+                'blocked': True,
+                'reason': AUTO_RUN_DISABLED_REASON,
+                'hint': AUTO_RUN_DISABLED_HINT,
+            },
+        }
+        if blocked_skipped_total:
+            # 同一轮里还有任务是被依赖门挡下的：一起说明，别让用户以为全是开关问题
+            block_data['dependency_gate'] = {
+                'blocked': True,
+                'skipped_blocked': blocked_skipped_total,
+            }
+        return ApiResponse.success(
+            block_data,
+            'Task dispatch blocked: auto-run disabled for this agent',
         ).to_response()
 
     items = []
@@ -727,6 +873,16 @@ def pull_tasks():
         'agent_profile': _build_agent_profile(agent),
         'tasks': items,
     }
+    if placement_report.get('auto_run_skipped'):
+        # 意愿门可观测性：开关关闭时，本次有「新出现但你没开自动干活」的 todo
+        # 被跳过——告知而非阻断，Agent 能解释自己为什么空手而归。
+        response_data['auto_run'] = {
+            'blocked': False,
+            'enabled': False,
+            'reason': AUTO_RUN_DISABLED_REASON,
+            'hint': AUTO_RUN_DISABLED_HINT,
+            'skipped_new_todos': placement_report['auto_run_skipped'],
+        }
     if blocked_skipped_total:
         # 依赖门可观测性：本次有候选任务因前置依赖未解除被跳过（非阻塞，仅告知）。
         # Agent/调用方可据此理解「明明有 TODO 却没派到任务」的空手而归。

@@ -59,7 +59,7 @@ def runtime_ctx(_isolated_app, client):
         workspace_id=org.id,
         owner_id=user.id,
         creator_user_id=user.id,
-        runner_enabled=True,
+        runner_enabled=True, auto_run_enabled=True,
         status=AgentStatus.ACTIVE,
     )
     db.session.add(agent)

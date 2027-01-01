@@ -1,22 +1,51 @@
-"""过期租约回收：把「抢到但没人干」的任务放回 TODO。
+"""租约回收：把「抢到但没人干」「显示在干其实没人干」的任务放回 TODO。
 
-为什么需要：`auto_assign_task` 在创建任务时就同步建 `AgentTaskAttempt + AgentTaskLease`
-并把任务推进到 `IN_PROGRESS`。如果执行它的 Agent 之后掉线/崩溃/根本没在拉，
-租约会一直挂到 `expires_at`，期间任务在看板上显示「在干」、实际无人推进；
-而 pull 侧只有在「有新任务被拉」时才会顺手把过期租约标 inactive，于是没人拉就没人清。
+两条回收路径（幂等、可重复调用）：
 
-reclaim_expired_leases() 做三件事（幂等、可重复调用）：
-1. 把过期的 active 租约置 inactive（unique(task_id, active) 约束要求先清 inactive 行）；
-2. 对应的 attempt 标 ABORTED + 结束时间；
-3. 任务若已无任何活跃租约、且仍是 IN_PROGRESS，退回 TODO 并记录 TaskHistory，
-   让看板与真实状态一致、也让下一次派发/pull 能准确挑到它。
+A. 过期租约（reclaim_expired_leases）——`auto_assign_task` 在创建任务时就同步建
+   `AgentTaskAttempt + AgentTaskLease` 并把任务推进到 `IN_PROGRESS`。如果执行它的
+   Agent 之后掉线/崩溃/根本没在拉，租约会一直挂到 `expires_at`，期间任务在看板上
+   显示「在干」、实际无人推进；而 pull 侧只有在「有新任务被拉」时才会顺手把过期
+   租约标 inactive，于是没人拉就没人清。做三件事：
+   1. 把过期的 active 租约置 inactive（unique(task_id, active) 约束要求先清 inactive 行）；
+   2. 对应的 attempt 标 ABORTED + 结束时间；
+   3. 任务若已无任何活跃租约、且仍是 IN_PROGRESS，退回 TODO 并记录 TaskHistory。
+
+B. 孤儿任务（reclaim_orphan_tasks）——任务以 IN_PROGRESS 躺着，却**从来没有**（或
+   早已没有任何）active 租约：旧数据、派发中途异常提交、人工改状态、`grooming/评审`
+   路径把任务置 IN_PROGRESS 却没有配租约。A 路径只看得见「租约过期」，这类任务
+   永远抓不到，看板就永远显示「在干活」。B 路径按 `updated_at` 超过宽限期
+   （默认 30 分钟，远大于默认租约 120s）后把它退回 TODO 并写历史，`changed_by`
+   用 `system_orphan_reclaim` 与 A 路径区分。
+
+两路径都只动「无未过期活跃租约」的任务，重复调用不会二次改状态、不会重复写历史
+（历史行用 (task, action, changed_by) 判重）。
 
 由 scripts/run_agent_lease_reclaimer.py（独立进程薄壳）与 HTTP maintenance 入口共同驱动。
 """
 import logging
-from datetime import datetime
+import os
+from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
+
+# 孤儿任务宽限期（秒）：IN_PROGRESS 且无活跃租约的任务，`updated_at` 超过这么久
+# 才回 TODO。默认 30 分钟——远大于默认租约 TTL（120s），保证「刚被派发、租约正在
+# 建立」与「租约刚过期、等 A 路径处理」的窗口都不会被误判成孤儿。
+ORPHAN_GRACE_SECONDS_DEFAULT = 1800
+
+# 孤儿回收写 TaskHistory 时用的操作者标识（与 A 路径的 'system' 区分，便于追溯）。
+ORPHAN_HISTORY_ACTOR = 'system_orphan_reclaim'
+
+
+def orphan_grace_seconds() -> int:
+    raw = os.environ.get('ORPHAN_RECLAIM_GRACE_SECONDS')
+    if raw:
+        try:
+            return max(60, int(raw))
+        except (TypeError, ValueError):
+            pass
+    return ORPHAN_GRACE_SECONDS_DEFAULT
 
 
 def _db():
@@ -109,16 +138,16 @@ def reclaim_expired_leases(workspace_id=None, project_ids=None, limit=500, now=N
     for task_id in touched_tasks:
         if _has_active_lease(task_id, now):
             continue
-        task = db.session.get(Task, task_id)
-        if task is None or task.status != TaskStatus.IN_PROGRESS:
-            continue
-        task.status = TaskStatus.TODO
-        released.append(task_id)
+        if _release_task_to_todo(
+            db.session.get(Task, task_id), now,
+            history_actor='system',
+            history_comment='租约到期，任务已放回 TODO',
+        ):
+            released.append(task_id)
 
     if expired or released:
         # 历史行与状态变更放在同一个 commit 里：先 commit 再补历史，
         # 会出现「任务已回 TODO 但历史写入失败」的不可追溯窗口。
-        _log_history(released, now)
         db.session.commit()
         logger.info(
             "[LEASE_RECLAIM] expired=%s aborted_attempts=%s released_tasks=%s",
@@ -134,29 +163,119 @@ def reclaim_expired_leases(workspace_id=None, project_ids=None, limit=500, now=N
     }
 
 
-def _log_history(released_task_ids, now):
-    """给放回 TODO 的任务记一条历史，便于看板追溯。
+def reclaim_orphan_tasks(workspace_id=None, project_ids=None, limit=500, now=None,
+                         grace_seconds=None):
+    """把「IN_PROGRESS 但没有任何未过期活跃租约」的超期任务放回 TODO。
 
-    只 add 不 commit —— 由调用方与状态变更放进同一个事务提交。
+    为什么需要单列一路：A 路径（reclaim_expired_leases）从「过期租约」倒推任务，
+    只看得见曾经建过租约的任务。任务若被置 IN_PROGRESS 却从未建租约（旧数据、
+    派发中途异常提交、人工改状态、grooming/评审置 IN_PROGRESS 未配租约），
+    回收器永远抓不到，概览接口会一直报孤儿、看板一直显示「在干活」。
+
+    - `workspace_id`：只处理该组织的项目（按 Project.organization_id）；
+    - `project_ids`：只处理这些项目（HTTP maintenance 按调用者可见范围传入）；
+    - 两者都不传 = 全局系统级回收（独立 reaper 进程用）；
+    - `grace_seconds`：宽限期，默认 `orphan_grace_seconds()`（env
+      ORPHAN_RECLAIM_GRACE_SECONDS，默认 1800 秒）。
+
+    判定口径：只有「active 且未过期（expires_at > now）」的租约才算「真在干活」。
+    已过期但仍 active 的租约由 A 路径负责清理，B 路径同一轮里若已把任务回退，
+    A 路径随后仍会把该租约置 inactive 并把 attempt 标 ABORTED，两条路径互不冲突。
+
+    返回 {'orphan_released': [task_id, ...]}。幂等：第二次调用时任务已是 TODO，
+    不会再改状态、也不会重复写历史。
     """
-    if not released_task_ids:
-        return
+    from models import AgentTaskLease, Project, Task, TaskStatus, db
+
+    now = now or datetime.utcnow()
+    grace = int(grace_seconds) if grace_seconds is not None else orphan_grace_seconds()
+    grace = max(60, grace)
+    cutoff = now - timedelta(seconds=grace)
+
+    leased = db.session.query(AgentTaskLease.task_id).filter(
+        AgentTaskLease.active.is_(True),
+        AgentTaskLease.expires_at > now,
+    )
+    query = Task.query.filter(
+        Task.status == TaskStatus.IN_PROGRESS,
+        Task.updated_at <= cutoff,
+        Task.id.notin_(leased),
+    )
+    if workspace_id is not None:
+        query = query.join(Project, Task.project_id == Project.id).filter(
+            Project.organization_id == int(workspace_id))
+    if project_ids is not None:
+        project_ids = [int(pid) for pid in project_ids]
+        if not project_ids:
+            # 空范围 = 什么都不该动（不能退化成「全量回收」）
+            return {'orphan_released': []}
+        query = query.filter(Task.project_id.in_(project_ids))
+
+    candidates = query.order_by(Task.updated_at.asc(), Task.id.asc()).limit(limit).all()
+
+    released = []
+    for task in candidates:
+        if _release_task_to_todo(
+            task, now,
+            history_actor=ORPHAN_HISTORY_ACTOR,
+            history_comment=(
+                f'任务处于进行中但没有任何活跃租约，超过宽限期（{int(grace)} 秒）'
+                f'，已放回 TODO 重新排队'
+            ),
+        ):
+            released.append(task.id)
+
+    if released:
+        db.session.commit()
+        logger.info(
+            "[LEASE_RECLAIM] orphan_released=%s grace=%ss",
+            len(released), int(grace),
+        )
+    else:
+        db.session.rollback()
+
+    return {'orphan_released': released}
+
+
+def _release_task_to_todo(task, now, history_actor, history_comment):
+    """把一个无活跃租约、仍 IN_PROGRESS 的任务退回 TODO 并写历史（不 commit）。
+
+    返回 True 表示真的改了状态；状态不是 IN_PROGRESS 时不写任何东西（幂等的关键
+    一步——重复调用第二次看到的已经是 TODO）。
+    """
+    from models import TaskHistory, TaskStatus
+
+    if task is None or task.status != TaskStatus.IN_PROGRESS:
+        return False
+    history_exists = TaskHistory.query.filter_by(
+        task_id=task.id,
+        field_name='status',
+        changed_by=history_actor,
+    ).first()
+    task.status = TaskStatus.TODO
+    if not history_exists:
+        # 只 add 不 commit——与状态变更同一个事务，避免「已回 TODO 但历史缺失」。
+        # 调用方保证本函数只在事务内、不会被提前 commit。
+        _add_history(task.id, now, history_actor, history_comment)
+    return True
+
+
+def _add_history(task_id, now, history_actor, history_comment):
     try:
-        from models import ActionType, TaskHistory
+        from models import ActionType, TaskHistory, db
     except ImportError:  # pragma: no cover — 历史模型改名时的兜底
         return
-    for task_id in released_task_ids:
-        try:
-            db = _db()
-            db.session.add(TaskHistory(
-                task_id=task_id,
-                action=ActionType.STATUS_CHANGED,
-                field_name='status',
-                old_value='IN_PROGRESS',
-                new_value='TODO',
-                changed_by='system',
-                comment='租约到期，任务已放回 TODO',
-            ))
-        except Exception:  # noqa: BLE001 — 单条历史失败不致命
-            logger.exception("[LEASE_RECLAIM] history failed task=%s", task_id)
+    try:
+        db.session.add(TaskHistory(
+            task_id=task_id,
+            action=ActionType.STATUS_CHANGED,
+            field_name='status',
+            old_value='IN_PROGRESS',
+            new_value='TODO',
+            changed_by=history_actor,
+            comment=history_comment,
+        ))
+    except Exception:  # noqa: BLE001 — 单条历史失败不致命
+        logger.exception("[LEASE_RECLAIM] history failed task=%s", task_id)
+
 

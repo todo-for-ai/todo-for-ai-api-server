@@ -229,7 +229,8 @@ class TestPullBudgetGate:
 
         user = user_factory()
         org = organization_factory(owner_id=user.id)
-        agent = agent_factory(workspace_id=org.id, runner_enabled=True)
+        agent = agent_factory(workspace_id=org.id, runner_enabled=True,
+                                     auto_run_enabled=True)
         key_row, raw_key = AgentKey.generate_key(
             name=f"Budget Key {uuid.uuid4().hex[:6]}", workspace_id=org.id,
             agent_id=agent.id, created_by_user_id=user.id,
@@ -281,7 +282,8 @@ class TestPullBudgetGate:
 
         user = user_factory()
         org = organization_factory(owner_id=user.id)
-        agent = agent_factory(workspace_id=org.id, runner_enabled=True)
+        agent = agent_factory(workspace_id=org.id, runner_enabled=True,
+                                     auto_run_enabled=True)
         key_row, raw_key = AgentKey.generate_key(
             name=f"Budget Key {uuid.uuid4().hex[:6]}", workspace_id=org.id,
             agent_id=agent.id, created_by_user_id=user.id,

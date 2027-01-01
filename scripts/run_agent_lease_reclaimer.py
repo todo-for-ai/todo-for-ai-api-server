@@ -20,13 +20,17 @@ logger = logging.getLogger('lease_reclaimer')
 
 def _run_once(app):
     with app.app_context():
-        from services.lease_reclaim import reclaim_expired_leases
+        from services.lease_reclaim import (reclaim_expired_leases,
+                                            reclaim_orphan_tasks)
         summary = reclaim_expired_leases()
+        orphan_summary = reclaim_orphan_tasks()
         logger.info(
-            "reclaim done expired_leases=%s aborted_attempts=%s released_tasks=%s",
+            "reclaim done expired_leases=%s aborted_attempts=%s released_tasks=%s "
+            "orphan_released=%s",
             summary['expired_leases'], summary['aborted_attempts'],
-            len(summary['released_tasks']),
+            len(summary['released_tasks']), len(orphan_summary['orphan_released']),
         )
+        summary['orphan_released'] = orphan_summary['orphan_released']
         return summary
 
 
@@ -53,10 +57,12 @@ def main():
     summary = _run_once(app)
     print(
         "LEASE_RECLAIM_OK expired_leases=%(expired_leases)s "
-        "aborted_attempts=%(aborted_attempts)s released_tasks=%(n)s" % {
+        "aborted_attempts=%(aborted_attempts)s released_tasks=%(n)s "
+        "orphan_released=%(orphan)s" % {
             'expired_leases': summary['expired_leases'],
             'aborted_attempts': summary['aborted_attempts'],
             'n': len(summary['released_tasks']),
+            'orphan': len(summary['orphan_released']),
         }
     )
     return 0

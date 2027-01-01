@@ -117,5 +117,9 @@ def ingest_gitlab(workspace_id: int, payload: dict) -> dict:
 
     config.last_synced_at = datetime.utcnow()
     db.session.commit()
+    # 提交之后再派发（见 services/auto_run_dispatch 说明）
+    if result.get('handled'):
+        from services.auto_run_dispatch import dispatch_auto_run_by_id
+        dispatch_auto_run_by_id(result.get('task_id'), source='connector:gitlab')
     logger.info("connector.ingested_gitlab", workspace_id=workspace_id, **result)
     return result

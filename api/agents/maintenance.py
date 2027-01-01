@@ -164,14 +164,17 @@ def health_check():
         # 3.5 回收过期 AgentTaskLease（pull 侧租约），并把无租约的 IN_PROGRESS 任务放回 TODO。
         #     按调用者可见项目限定范围：这是普通用户也能调的端点，不加范围会回收掉
         #     别人组织里正在跑的任务（既有 TaskAssignment 过期处理同样按 owner 限定）。
-        from services.lease_reclaim import reclaim_expired_leases
-        reclaim_summary = reclaim_expired_leases(
-            project_ids=accessible_user_project_ids(current_user))
+        #     之后再过一遍孤儿任务（IN_PROGRESS 但没有任何活跃租约、且已超过宽限期）：
+        #     这类任务从没建过租约（旧数据/派发中途异常/人工改状态），A 路径看不见。
+        from services.lease_reclaim import reclaim_expired_leases, reclaim_orphan_tasks
+        scope = accessible_user_project_ids(current_user)
+        reclaim_summary = reclaim_expired_leases(project_ids=scope)
+        orphan_summary = reclaim_orphan_tasks(project_ids=scope)
 
         db.session.commit()
 
         # 4. Audit log
-        if stale_agents or expired_assignments or escalated_ids:
+        if stale_agents or expired_assignments or escalated_ids or orphan_summary["orphan_released"]:
             AuditLog.record(
                 action="maintenance.health_check",
                 resource_type="system",
@@ -182,6 +185,7 @@ def health_check():
                     "stale_agents": stale_agent_ids,
                     "expired_leases": expired_count,
                     "escalated_tasks": escalated_ids,
+                    "orphan_released_tasks": orphan_summary["orphan_released"],
                 },
                 ip_address=_client_ip(),
             )
@@ -196,6 +200,7 @@ def health_check():
                 "escalated_task_ids": escalated_ids,
                 "reclaimed_agent_leases": reclaim_summary["expired_leases"],
                 "released_task_ids": reclaim_summary["released_tasks"],
+                "orphan_reclaimed_tasks": orphan_summary["orphan_released"],
             },
             f"Health check complete: {len(stale_agent_ids)} stale agent(s), {expired_count} expired lease(s), {len(escalated_ids)} escalated task(s)",
         ).to_response()

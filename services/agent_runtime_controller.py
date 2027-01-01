@@ -506,13 +506,33 @@ class AgentRuntimeController(RuntimeProvider):
                 return False
             return int(task.project_id) in allowed
 
+        def _picker_workspace_id(candidate):
+            """门禁事件归属的工作区：先看候选自身的 workspace，再退回任务所属组织。"""
+            return int(candidate.workspace_id or org_id) if (candidate.workspace_id or org_id) else None
+
+        def _blocked(candidate, gate, detail=None):
+            """记一次候选被挡下：日志照旧，另写一条持久化阻断（节流、不抛）。"""
+            try:
+                from services.auto_run_block_log import record_dispatch_blocked
+                record_dispatch_blocked(
+                    workspace_id=_picker_workspace_id(candidate),
+                    agent_id=candidate.id,
+                    gate=gate,
+                    task_id=getattr(task, 'id', None),
+                    detail=detail,
+                )
+            except Exception:  # noqa: BLE001 — 观测记录不得影响派发
+                pass
+
         def _pick_dispatchable_agent(query, scope_workspace_id):
             """多 Agent 编排派发选择器：依次过 授权项目范围 → 工作时间区间 →
             token 预算 → 并发容量（工作区「同时干活」Agent 上限）四道门，
             再按当前活跃租约数升序（负载均衡，次序稳定）挑出执行者。
 
             被门禁挡下的候选只跳过不报错：任务留在 TODO，等窗口打开 /
-            预算恢复 / 有 Agent 空出来后由 pull 兜底领取。
+            预算恢复 / 有 Agent 空出来后由 pull 兜底领取。每次挡下都写一条
+            `dispatch.blocked` 活动事件，让「开了自动干活为什么没干活」在
+            overview 接口/前端可读，而不是只剩一行日志。
             """
             best_key, best_agent = None, None
             for candidate in query.all():
@@ -521,6 +541,7 @@ class AgentRuntimeController(RuntimeProvider):
                         "runtime.auto_assign_project_skipped agent_id=%s project_id=%s",
                         candidate.id, task.project_id,
                     )
+                    _blocked(candidate, 'project_scope', {'project_id': task.project_id})
                     continue
 
                 # 明确离线的 Agent 不抢单：任务留在 TODO，等它上线后由 pull 领取，
@@ -530,12 +551,14 @@ class AgentRuntimeController(RuntimeProvider):
                     logger.info(
                         "runtime.auto_assign_offline_skipped agent_id=%s", candidate.id,
                     )
+                    _blocked(candidate, 'offline')
                     continue
 
                 if not is_in_working_window(candidate.working_schedule or {}):
                     logger.info(
                         "runtime.auto_assign_window_skipped agent_id=%s", candidate.id,
                     )
+                    _blocked(candidate, 'working_window')
                     continue
 
                 from services.quota_guard import has_pending_quota_block
@@ -543,6 +566,7 @@ class AgentRuntimeController(RuntimeProvider):
                     logger.info(
                         "runtime.auto_assign_quota_blocked agent_id=%s", candidate.id,
                     )
+                    _blocked(candidate, 'quota_blocked')
                     continue
 
                 violations = check_budgets(
@@ -560,6 +584,7 @@ class AgentRuntimeController(RuntimeProvider):
                         "runtime.auto_assign_budget_blocked agent_id=%s violations=%s",
                         candidate.id, len(violations),
                     )
+                    _blocked(candidate, 'budget', {'violations': len(violations)})
                     continue
 
                 capacity = check_dispatch_capacity(scope_workspace_id, candidate.id)
@@ -568,6 +593,10 @@ class AgentRuntimeController(RuntimeProvider):
                         "runtime.auto_assign_capacity_skipped agent_id=%s active=%s limit=%s",
                         candidate.id, capacity['active_agents'], capacity['limit'],
                     )
+                    _blocked(candidate, 'capacity', {
+                        'active_agents': capacity['active_agents'],
+                        'limit': capacity['limit'],
+                    })
                     continue
 
                 key = (agent_active_lease_count(candidate.id), candidate.id)
@@ -615,6 +644,18 @@ class AgentRuntimeController(RuntimeProvider):
                 status='ACTIVE'
             ), task.owner_id)
         if not agent:
+            # 候选池整体为空时也给用户一个可读原因（否则任务静静躺在 TODO 没人领）。
+            # 工作区归属以任务项目所属组织为准；项目无组织则跳过（事件表要求工作区）。
+            try:
+                from services.auto_run_block_log import record_dispatch_blocked
+                record_dispatch_blocked(
+                    workspace_id=org_id,
+                    gate='no_eligible_agent',
+                    task_id=getattr(task, 'id', None),
+                    detail={'project_id': task.project_id},
+                )
+            except Exception:  # noqa: BLE001 — 观测记录不得影响派发
+                pass
             return
 
         now = now_utc()

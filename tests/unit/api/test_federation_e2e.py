@@ -418,7 +418,7 @@ class TestDelegation:
         with b.app.app_context():
             agent = Agent(name="remote-worker", workspace_id=b.org.id,
                           owner_id=b.user.id, creator_user_id=b.user.id,
-                          runner_enabled=True, status=AgentStatus.ACTIVE,
+                          runner_enabled=True, auto_run_enabled=True, status=AgentStatus.ACTIVE,
                           capabilities=["research"])
             db.session.add(agent)
             db.session.commit()

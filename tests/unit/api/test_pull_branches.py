@@ -77,6 +77,7 @@ def runtime_ctx(_isolated_app, client):
         owner_id=user.id,
         creator_user_id=user.id,
         runner_enabled=True,
+        auto_run_enabled=True,
         status=AgentStatus.ACTIVE,
     )
     db.session.add(agent)
@@ -407,7 +408,8 @@ class TestPullEndpoint:
 class TestFetchNextTask:
     def test_empty_allowed_ids_is_unrestricted(self, runtime_ctx):
         from api.agent_runtime_pull import _fetch_next_task, _resolve_accessible_project_ids
-        agent = SimpleNamespace(allowed_project_ids=[], workspace_id=runtime_ctx["org"].id)
+        agent = SimpleNamespace(allowed_project_ids=[], workspace_id=runtime_ctx["org"].id,
+                                auto_run_enabled=True)
         # 空列表 falsy → 无项目限制语义（与 None 一致）
         assert _resolve_accessible_project_ids(agent) is None
         assert _fetch_next_task(agent)[:2] == (None, 0)
@@ -417,7 +419,7 @@ class TestFetchNextTask:
             _fetch_next_task, _resolve_accessible_project_ids,
         )
         agent = SimpleNamespace(allowed_project_ids=[runtime_ctx["project"].id, "abc"],
-                                workspace_id=runtime_ctx["org"].id)
+                                workspace_id=runtime_ctx["org"].id, auto_run_enabled=True)
         assert _resolve_accessible_project_ids(agent) is not None
         _make_task_in(runtime_ctx)
         task, blocked_skipped, _ = _fetch_next_task(agent)
@@ -426,13 +428,15 @@ class TestFetchNextTask:
 
     def test_no_tasks_returns_none(self, runtime_ctx):
         from api.agent_runtime_pull import _fetch_next_task
-        agent = SimpleNamespace(allowed_project_ids=None, workspace_id=runtime_ctx["org"].id)
+        agent = SimpleNamespace(allowed_project_ids=None, workspace_id=runtime_ctx["org"].id,
+                                auto_run_enabled=True)
         assert _fetch_next_task(agent)[:2] == (None, 0)
 
     def test_active_lease_skips_task(self, runtime_ctx):
         from models import AgentTaskLease, db
         from api.agent_runtime_pull import _fetch_next_task
-        agent = SimpleNamespace(allowed_project_ids=None, workspace_id=runtime_ctx["org"].id)
+        agent = SimpleNamespace(allowed_project_ids=None, workspace_id=runtime_ctx["org"].id,
+                                auto_run_enabled=True)
         task = _make_task_in(runtime_ctx)
         db.session.add(AgentTaskLease(
             lease_id=f"lea_{uuid.uuid4().hex[:6]}", task_id=task.id,
@@ -456,7 +460,8 @@ class TestFetchNextTask:
         task.creator_id = runtime_ctx["user"].id
         db.session.commit()
 
-        agent = SimpleNamespace(allowed_project_ids=None, workspace_id=runtime_ctx["org"].id)
+        agent = SimpleNamespace(allowed_project_ids=None, workspace_id=runtime_ctx["org"].id,
+                                auto_run_enabled=True)
         picked, blocked, _ = _fetch_next_task(agent)
         assert picked is not None and picked.id == task.id
         assert blocked == 0
@@ -486,7 +491,8 @@ class TestFetchNextTask:
         db.session.add(foreign_task)
         db.session.commit()
 
-        agent = SimpleNamespace(allowed_project_ids=None, workspace_id=runtime_ctx["org"].id)
+        agent = SimpleNamespace(allowed_project_ids=None, workspace_id=runtime_ctx["org"].id,
+                                auto_run_enabled=True)
         assert _fetch_next_task(agent)[:2] == (None, 0)
 
 

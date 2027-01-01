@@ -15,7 +15,8 @@ def _make_runtime_world(client, db_session, user_factory, organization_factory, 
 
     user = user_factory()
     org = organization_factory(owner_id=user.id)
-    agent = agent_factory(workspace_id=org.id, creator_user_id=user.id)
+    agent = agent_factory(workspace_id=org.id, creator_user_id=user.id,
+                          auto_run_enabled=True)
     project = project_factory(owner_id=user.id, organization_id=org.id)
 
     key_row, raw_key = AgentKey.generate_key(
