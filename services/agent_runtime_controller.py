@@ -474,11 +474,14 @@ class AgentRuntimeController(RuntimeProvider):
 
 
     @staticmethod
-    def auto_assign_task(task):
+    def auto_assign_task(task, preferred_agent_id=None):
         """Auto-assign AI task to an active agent on creation.
 
         This creates an AgentTaskAttempt and AgentTaskLease immediately
         so the runtime can pull the task without waiting for WebSocket push.
+
+        只有「真正想自动干活」的 Agent 才会被选中：auto_run_enabled（意愿）
+        与 runner_enabled（能力）同时为真，且任务项目落在该 Agent 的授权范围内。
         """
         from models import Agent, AgentTaskAttempt, AgentTaskLease, TaskStatus, db
         from models.project import Project
@@ -494,16 +497,41 @@ class AgentRuntimeController(RuntimeProvider):
         )
         from services.budget_service import check_budgets, raise_budget_exceeded
 
+        def _allows_project(candidate):
+            """授权的项目范围为 [] 时表示整个 workspace（组织）。"""
+            allowed = [int(pid) for pid in (candidate.allowed_project_ids or []) if str(pid).isdigit()]
+            if not allowed:
+                return True
+            if not task.project_id:
+                return False
+            return int(task.project_id) in allowed
+
         def _pick_dispatchable_agent(query, scope_workspace_id):
-            """多 Agent 编排派发选择器：依次过 工作时间区间 → token 预算 →
-            并发容量（工作区「同时干活」Agent 上限）三道门，再按当前活跃
-            租约数升序（负载均衡，次序稳定）挑出执行者。
+            """多 Agent 编排派发选择器：依次过 授权项目范围 → 工作时间区间 →
+            token 预算 → 并发容量（工作区「同时干活」Agent 上限）四道门，
+            再按当前活跃租约数升序（负载均衡，次序稳定）挑出执行者。
 
             被门禁挡下的候选只跳过不报错：任务留在 TODO，等窗口打开 /
             预算恢复 / 有 Agent 空出来后由 pull 兜底领取。
             """
             best_key, best_agent = None, None
             for candidate in query.all():
+                if not _allows_project(candidate):
+                    logger.info(
+                        "runtime.auto_assign_project_skipped agent_id=%s project_id=%s",
+                        candidate.id, task.project_id,
+                    )
+                    continue
+
+                # 明确离线的 Agent 不抢单：任务留在 TODO，等它上线后由 pull 领取，
+                # 避免租约被离线 Agent 占住直到过期。
+                from services.agent_presence import is_agent_usable
+                if not is_agent_usable(candidate):
+                    logger.info(
+                        "runtime.auto_assign_offline_skipped agent_id=%s", candidate.id,
+                    )
+                    continue
+
                 if not is_in_working_window(candidate.working_schedule or {}):
                     logger.info(
                         "runtime.auto_assign_window_skipped agent_id=%s", candidate.id,
@@ -550,16 +578,39 @@ class AgentRuntimeController(RuntimeProvider):
         org_id = None
         if task.project_id:
             org_id = db.session.get(Project, task.project_id).organization_id
-        agent = None
-        if org_id is not None:
+
+        # 触发器指定的执行者优先：仍然要走同一套门禁，只是候选池收窄。
+        if preferred_agent_id:
+            preferred = Agent.query.filter_by(
+                id=int(preferred_agent_id),
+                auto_run_enabled=True,
+                runner_enabled=True,
+                status='ACTIVE',
+            ).first()
+            if preferred is not None:
+                scope_ws = preferred.workspace_id
+                agent = _pick_dispatchable_agent(
+                    Agent.query.filter_by(id=preferred.id), scope_ws,
+                )
+            else:
+                logger.info(
+                    "runtime.auto_assign_preferred_unavailable agent_id=%s", preferred_agent_id,
+                )
+                agent = None
+        else:
+            agent = None
+
+        if agent is None and org_id is not None:
             agent = _pick_dispatchable_agent(Agent.query.filter_by(
                 workspace_id=org_id,
+                auto_run_enabled=True,
                 runner_enabled=True,
                 status='ACTIVE'
             ), org_id)
         if agent is None:
             agent = _pick_dispatchable_agent(Agent.query.filter_by(
                 workspace_id=task.owner_id,
+                auto_run_enabled=True,
                 runner_enabled=True,
                 status='ACTIVE'
             ), task.owner_id)

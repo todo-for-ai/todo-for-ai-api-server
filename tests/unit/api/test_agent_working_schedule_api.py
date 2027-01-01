@@ -259,7 +259,7 @@ def test_auto_assign_skips_out_of_window_agent(db_session, user_factory,
 
     user = user_factory()
     org = organization_factory(owner_id=user.id)
-    agent = agent_factory(workspace_id=org.id, runner_enabled=True,
+    agent = agent_factory(workspace_id=org.id, runner_enabled=True, auto_run_enabled=True,
                           working_schedule=NEVER_SCHEDULE)
     project = project_factory(owner_id=user.id, organization_id=org.id)
     task = task_factory(project_id=project.id, owner_id=org.id, is_ai_task=True)
@@ -279,7 +279,7 @@ def test_auto_assign_assigns_in_window_agent(db_session, user_factory,
 
     user = user_factory()
     org = organization_factory(owner_id=user.id)
-    agent = agent_factory(workspace_id=org.id, runner_enabled=True,
+    agent = agent_factory(workspace_id=org.id, runner_enabled=True, auto_run_enabled=True,
                           working_schedule=ALWAYS_SCHEDULE)
     project = project_factory(owner_id=user.id, organization_id=org.id)
     task = task_factory(project_id=project.id, owner_id=org.id, is_ai_task=True)
@@ -315,6 +315,97 @@ def test_workspace_agent_patch_working_schedule(client, db_session, user_factory
     # 非法配置不落库
     resp = client.get(url, headers=headers)
     assert resp.get_json()["data"]["working_schedule"]["includes"][0]["type"] == "daily"
+
+
+# ────────────────────────── 自动干活开关（auto_run_enabled）门禁 ──────────────────────────
+
+def test_auto_assign_skips_agent_without_auto_run(db_session, user_factory,
+                                                  organization_factory, agent_factory,
+                                                  project_factory, task_factory):
+    """runner_enabled=True 但没开自动干活：不建租约，任务留在 TODO。"""
+    from services.agent_runtime_controller import AgentRuntimeController
+    from models import AgentTaskLease, TaskStatus
+
+    user = user_factory()
+    org = organization_factory(owner_id=user.id)
+    agent = agent_factory(workspace_id=org.id, runner_enabled=True,
+                          auto_run_enabled=False, working_schedule=ALWAYS_SCHEDULE)
+    project = project_factory(owner_id=user.id, organization_id=org.id)
+    task = task_factory(project_id=project.id, owner_id=org.id, is_ai_task=True)
+
+    AgentRuntimeController.auto_assign_task(task)
+
+    assert AgentTaskLease.query.filter_by(agent_id=agent.id).count() == 0
+    db_session.expire_all()
+    assert task.status == TaskStatus.TODO
+
+
+def test_auto_assign_assigns_agent_with_auto_run(db_session, user_factory,
+                                                 organization_factory, agent_factory,
+                                                 project_factory, task_factory):
+    """开关打开 + 托管执行：自动建租约并把任务推进到 IN_PROGRESS。"""
+    from services.agent_runtime_controller import AgentRuntimeController
+    from models import AgentTaskAttempt, AgentTaskLease, TaskStatus
+
+    user = user_factory()
+    org = organization_factory(owner_id=user.id)
+    agent = agent_factory(workspace_id=org.id, runner_enabled=True,
+                          auto_run_enabled=True, working_schedule=ALWAYS_SCHEDULE)
+    project = project_factory(owner_id=user.id, organization_id=org.id)
+    task = task_factory(project_id=project.id, owner_id=org.id, is_ai_task=True)
+
+    AgentRuntimeController.auto_assign_task(task)
+
+    assert AgentTaskLease.query.filter_by(agent_id=agent.id, active=True).count() == 1
+    assert AgentTaskAttempt.query.filter_by(agent_id=agent.id, task_id=task.id).count() == 1
+    db_session.expire_all()
+    assert task.status == TaskStatus.IN_PROGRESS
+
+
+def test_auto_assign_skips_project_outside_allowed(db_session, user_factory,
+                                                   organization_factory, agent_factory,
+                                                   project_factory, task_factory):
+    """allowed_project_ids 非空时，范围外的项目不派活。"""
+    from services.agent_runtime_controller import AgentRuntimeController
+    from models import AgentTaskLease, TaskStatus
+
+    user = user_factory()
+    org = organization_factory(owner_id=user.id)
+    allowed = project_factory(owner_id=user.id, organization_id=org.id)
+    other = project_factory(owner_id=user.id, organization_id=org.id)
+    agent = agent_factory(workspace_id=org.id, runner_enabled=True,
+                          auto_run_enabled=True, allowed_project_ids=[allowed.id],
+                          working_schedule=ALWAYS_SCHEDULE)
+    task = task_factory(project_id=other.id, owner_id=org.id, is_ai_task=True)
+
+    AgentRuntimeController.auto_assign_task(task)
+
+    assert AgentTaskLease.query.filter_by(agent_id=agent.id).count() == 0
+    db_session.expire_all()
+    assert task.status == TaskStatus.TODO
+
+
+def test_auto_assign_accepts_trigger_preferred_agent(db_session, user_factory,
+                                                     organization_factory, agent_factory,
+                                                     project_factory, task_factory):
+    """触发器指定执行者时优先用它（但仍要求它开了自动干活）。"""
+    from services.agent_runtime_controller import AgentRuntimeController
+    from models import AgentTaskLease
+
+    user = user_factory()
+    org = organization_factory(owner_id=user.id)
+    busy = agent_factory(workspace_id=org.id, runner_enabled=True,
+                         auto_run_enabled=True, working_schedule=ALWAYS_SCHEDULE)
+    preferred = agent_factory(workspace_id=org.id, runner_enabled=True,
+                              auto_run_enabled=True, working_schedule=ALWAYS_SCHEDULE)
+    project = project_factory(owner_id=user.id, organization_id=org.id)
+    task = task_factory(project_id=project.id, owner_id=org.id, is_ai_task=True)
+
+    AgentRuntimeController.auto_assign_task(task, preferred_agent_id=preferred.id)
+
+    leases = AgentTaskLease.query.filter_by(task_id=task.id, active=True).all()
+    assert len(leases) == 1
+    assert leases[0].agent_id == preferred.id
 
 
 # ────────────────────────── introspect 下发 ──────────────────────────
