@@ -695,6 +695,43 @@ class TestRunnerConfigRoutes:
             "allowed_domains": ["a.com", "b.org", "42"],
         }
 
+    def test_get_auto_run_defaults_to_false(self, env, client):
+        resp = client.get(self._url(env), headers=env["headers"])
+        assert resp.status_code == 200
+        data = resp.get_json()["data"]
+        assert data["auto_run_enabled"] is False
+        # 空 allowed_project_ids = 整个组织
+        assert data["auto_run_scope"]["all_projects"] is True
+        assert data["auto_run_scope"]["workspace_id"] == env["org"].id
+
+    def test_patch_auto_run_enabled_roundtrip(self, env, client):
+        resp = client.patch(self._url(env), headers=env["headers"],
+                            json={"auto_run_enabled": "true"})
+        assert resp.status_code == 200
+        assert resp.get_json()["data"]["auto_run_enabled"] is True
+        db.session.expire_all()
+        assert db.session.get(type(env["agent"]), env["agent"].id).auto_run_enabled is True
+
+        resp = client.patch(self._url(env), headers=env["headers"],
+                            json={"auto_run_enabled": False})
+        assert resp.status_code == 200
+        assert resp.get_json()["data"]["auto_run_enabled"] is False
+
+    def test_auto_run_scope_lists_allowed_projects(self, env, client):
+        from models import Agent, Project
+        project = Project(name="scoped-proj", owner_id=env["user"].id,
+                          organization_id=env["org"].id)
+        db.session.add(project)
+        db.session.commit()
+        env["agent"].allowed_project_ids = [project.id]
+        db.session.commit()
+
+        data = client.get(self._url(env), headers=env["headers"]).get_json()["data"]
+        scope = data["auto_run_scope"]
+        assert scope["all_projects"] is False
+        assert scope["project_ids"] == [project.id]
+        assert scope["projects"] == [{"id": project.id, "name": "scoped-proj"}]
+
 
 # ─────────────────────────── 运行路由 ───────────────────────────
 

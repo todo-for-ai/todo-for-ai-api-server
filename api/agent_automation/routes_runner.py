@@ -9,6 +9,29 @@ from . import agent_automation_bp
 from .constants import ALLOWED_EXECUTION_MODES
 from .shared import _get_agent_or_404, _parse_bool
 
+
+def _auto_run_scope(agent):
+    """自动干活的生效范围：组织 +（授权的）项目清单。
+
+    allowed_project_ids 为空表示整个 workspace（组织）；非空则只在这些项目内生效。
+    """
+    project_ids = [int(pid) for pid in (agent.allowed_project_ids or []) if str(pid).isdigit()]
+    scope = {
+        'workspace_id': agent.workspace_id,
+        'project_ids': project_ids,
+        'all_projects': not project_ids,
+    }
+    if project_ids:
+        from models import Project
+        projects = Project.query.filter(Project.id.in_(project_ids)).all()
+        by_id = {int(p.id): p for p in projects}
+        scope['projects'] = [
+            {'id': pid, 'name': by_id[pid].name if pid in by_id else None}
+            for pid in project_ids
+        ]
+    return scope
+
+
 @agent_automation_bp.route('/workspaces/<int:workspace_id>/agents/<int:agent_id>/runner-config', methods=['GET'])
 @unified_auth_required
 def get_runner_config(workspace_id, agent_id):
@@ -25,6 +48,8 @@ def get_runner_config(workspace_id, agent_id):
         {
             'execution_mode': agent.execution_mode or 'external_pull',
             'runner_enabled': bool(agent.runner_enabled),
+            'auto_run_enabled': bool(agent.auto_run_enabled),
+            'auto_run_scope': _auto_run_scope(agent),
             'sandbox_profile': agent.sandbox_profile or 'standard',
             'sandbox_policy': agent.sandbox_policy or {'network_mode': 'whitelist', 'allowed_domains': []},
             'runner_config_version': agent.runner_config_version or 1,
@@ -46,7 +71,8 @@ def patch_runner_config(workspace_id, agent_id):
         return manage_err
 
     data = validate_json_request(
-        optional_fields=['execution_mode', 'runner_enabled', 'sandbox_profile', 'sandbox_policy']
+        optional_fields=['execution_mode', 'runner_enabled', 'auto_run_enabled',
+                         'sandbox_profile', 'sandbox_policy']
     )
     if isinstance(data, tuple):
         return data
@@ -59,6 +85,9 @@ def patch_runner_config(workspace_id, agent_id):
 
     if 'runner_enabled' in data:
         agent.runner_enabled = _parse_bool(data.get('runner_enabled'), False)
+
+    if 'auto_run_enabled' in data:
+        agent.auto_run_enabled = _parse_bool(data.get('auto_run_enabled'), False)
 
     if 'sandbox_profile' in data:
         agent.sandbox_profile = str(data.get('sandbox_profile') or 'standard').strip()[:64] or 'standard'

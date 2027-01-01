@@ -71,6 +71,10 @@ class Agent(BaseModel):
     handoff_policy = Column(JSON, comment='移交策略')
     execution_mode = Column(String(32), default='external_pull', nullable=False, comment='执行模式')
     runner_enabled = Column(Boolean, default=False, nullable=False, comment='是否启用平台托管Runner')
+    auto_run_enabled = Column(
+        Boolean, default=False, nullable=False,
+        comment='是否自动领取所属组织/授权项目下新出现的 AI 任务',
+    )
     sandbox_profile = Column(String(64), default='standard', nullable=False, comment='沙箱配置档位')
     sandbox_policy = Column(JSON, comment='沙箱策略')
     max_concurrency = Column(Integer, default=1, comment='最大并发')
@@ -142,6 +146,7 @@ class Agent(BaseModel):
         data['handoff_policy'] = self.handoff_policy or {}
         data['execution_mode'] = self.execution_mode or 'external_pull'
         data['runner_enabled'] = bool(self.runner_enabled)
+        data['auto_run_enabled'] = bool(self.auto_run_enabled)
         data['sandbox_profile'] = self.sandbox_profile or 'standard'
         data['sandbox_policy'] = self.sandbox_policy or {'network_mode': 'whitelist', 'allowed_domains': []}
         data['temperature'] = float(self.temperature) if self.temperature is not None else None
