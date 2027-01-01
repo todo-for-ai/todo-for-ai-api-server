@@ -69,7 +69,7 @@ def runtime_ctx(client, db_session, user_factory, organization_factory, agent_fa
         agent = agent_factory(
             workspace_id=org.id,
             creator_user_id=user.id,
-            runner_enabled=True,
+            runner_enabled=True, auto_run_enabled=True,
         )
         created_agents.append(agent)
         key_row, raw_key = AgentKey.generate_key(

@@ -212,7 +212,7 @@ def test_pull_allowed_inside_working_window(client, db_session, user_factory,
                                             project_factory, task_factory):
     user, org, agent, agent_headers = _make_agent_key(
         client, db_session, user_factory, organization_factory, agent_factory,
-        working_schedule=ALWAYS_SCHEDULE,
+        working_schedule=ALWAYS_SCHEDULE, auto_run_enabled=True,
     )
     _seed_ai_task(db_session, project_factory, task_factory, user, org, "In window")
 

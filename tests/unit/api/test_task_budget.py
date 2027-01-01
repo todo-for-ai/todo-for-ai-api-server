@@ -62,7 +62,8 @@ def env(_isolated_app, client):
     db.session.add(project)
     db.session.flush()
     agent = Agent(name="worker", workspace_id=org.id, owner_id=user.id,
-                  creator_user_id=user.id, runner_enabled=True, status=AgentStatus.ACTIVE)
+                  creator_user_id=user.id, runner_enabled=True,
+                  auto_run_enabled=True, status=AgentStatus.ACTIVE)
     db.session.add(agent)
     db.session.commit()
     key_row, raw_key = AgentKey.generate_key(
