@@ -65,6 +65,9 @@ def _make_user_org(**org_kwargs):
 
 def _make_agent(org, role_template=None, working_schedule=None, **kwargs):
     from models import Agent
+    # auto_run_enabled 默认 False：想被 auto_assign_task 选中的 Agent
+    # 必须显式声明「愿意自动干活」。这里默认开，方便各用例只关心自己要验的门。
+    kwargs.setdefault("auto_run_enabled", True)
     agent = Agent(name=_unique("a"), workspace_id=org.id,
                   runner_enabled=True, role_template=role_template,
                   working_schedule=working_schedule, **kwargs)
@@ -225,6 +228,7 @@ def test_auto_assign_skipped_when_workspace_at_capacity():
     set_workspace_runtime_setting(org.id, max_concurrent_agents=1)
     # busy 不在候选集（runner_enabled=False），候选只剩 candidate → 被容量门挡下
     busy.runner_enabled = False
+    busy.auto_run_enabled = False
     db.session.commit()
 
     project = _make_project(user, org)

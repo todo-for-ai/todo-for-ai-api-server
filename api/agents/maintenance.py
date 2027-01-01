@@ -161,6 +161,13 @@ def health_check():
         # 3. Escalate overdue tasks
         escalated_ids = _escalate_overdue_tasks(owner_id=current_user.id)
 
+        # 3.5 回收过期 AgentTaskLease（pull 侧租约），并把无租约的 IN_PROGRESS 任务放回 TODO。
+        #     按调用者可见项目限定范围：这是普通用户也能调的端点，不加范围会回收掉
+        #     别人组织里正在跑的任务（既有 TaskAssignment 过期处理同样按 owner 限定）。
+        from services.lease_reclaim import reclaim_expired_leases
+        reclaim_summary = reclaim_expired_leases(
+            project_ids=accessible_user_project_ids(current_user))
+
         db.session.commit()
 
         # 4. Audit log
@@ -187,6 +194,8 @@ def health_check():
                 "expired_leases": expired_count,
                 "escalated_tasks": len(escalated_ids),
                 "escalated_task_ids": escalated_ids,
+                "reclaimed_agent_leases": reclaim_summary["expired_leases"],
+                "released_task_ids": reclaim_summary["released_tasks"],
             },
             f"Health check complete: {len(stale_agent_ids)} stale agent(s), {expired_count} expired lease(s), {len(escalated_ids)} escalated task(s)",
         ).to_response()
