@@ -184,6 +184,25 @@ AUTO_RUN_DISABLED_HINT = (
 )
 
 
+def _record_pull_blocked(agent, gate, detail=None, task_id=None):
+    """把 pull 路径上一次阻断写成持久化活动事件（节流、永不抛）。
+
+    runtime 每几秒轮询一次 /agent/tasks/pull，被挡下的原因以前只有日志；
+    这里落库后 overview 接口才能回答「开了自动干活为什么没干活」。
+    """
+    try:
+        from services.auto_run_block_log import record_dispatch_blocked
+        record_dispatch_blocked(
+            workspace_id=getattr(agent, 'workspace_id', None),
+            agent_id=getattr(agent, 'id', None),
+            gate=gate,
+            task_id=task_id,
+            detail=detail,
+        )
+    except Exception:  # noqa: BLE001 — 观测记录不得影响领取
+        pass
+
+
 def _is_explicitly_assigned_to_agent(task, agent_id):
     """任务是否被人/编排显式指派给这只 Agent（task.assignees 里的 agent 引用）。
 
@@ -643,6 +662,9 @@ def pull_tasks():
     schedule = agent.working_schedule or {}
     evaluation = evaluate_working_window(schedule)
     if not evaluation['in_window']:
+        _record_pull_blocked(agent, 'working_window', {
+            'next_window_at': evaluation.get('next_window_at'),
+        })
         return ApiResponse.success(
             {
                 'agent_profile': _build_agent_profile(agent),
@@ -660,6 +682,10 @@ def pull_tasks():
     #    Agent 不再领取新任务（已在岗者不受影响，可继续领）──
     capacity = check_dispatch_capacity(int(agent.workspace_id), int(agent.id))
     if not capacity['allowed']:
+        _record_pull_blocked(agent, 'capacity', {
+            'active_agents': capacity['active_agents'],
+            'limit': capacity['limit'],
+        })
         return ApiResponse.success(
             {
                 'agent_profile': _build_agent_profile(agent),
@@ -678,6 +704,7 @@ def pull_tasks():
     from services.quota_guard import has_pending_quota_block
 
     if has_pending_quota_block(agent.id):
+        _record_pull_blocked(agent, 'quota_blocked')
         return ApiResponse.success(
             {
                 'agent_profile': _build_agent_profile(agent),
@@ -713,6 +740,9 @@ def pull_tasks():
             }
 
     if budget_block:
+        _record_pull_blocked(agent, 'budget', {
+            'violations': len(budget_block.get('violations') or []),
+        }, task_id=budget_block.get('task_id'))
         return ApiResponse.success(
             {
                 'agent_profile': _build_agent_profile(agent),
@@ -734,6 +764,9 @@ def pull_tasks():
         and next_task is None
         and (placement_report.get('auto_run_skipped') or 0) > 0
     ):
+        _record_pull_blocked(agent, AUTO_RUN_DISABLED_REASON, {
+            'skipped_new_todos': placement_report.get('auto_run_skipped') or 0,
+        })
         block_data = {
             'agent_profile': _build_agent_profile(agent),
             'tasks': [],
