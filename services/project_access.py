@@ -140,6 +140,18 @@ def _agent_status_value(agent) -> str:
     return str(status or "").lower()
 
 
+def _agent_owner_user_id(agent) -> Optional[int]:
+    """Agent 归属用户（``owner_id`` 优先，回退 ``creator_user_id``）。
+
+    唯一入口在 ``models/agent.py`` 的 ``Agent.effective_owner_user_id()``；
+    这里是 services 层对外的同语义包装，便于本模块内部复用。
+    """
+    resolver = getattr(agent, "effective_owner_user_id", None)
+    if callable(resolver):
+        return resolver()
+    return getattr(agent, "owner_id", None) or getattr(agent, "creator_user_id", None)
+
+
 def agent_project_access(agent, project) -> Optional[str]:
     """返回 Agent 访问项目的授权来源（``workspace`` / ``owner``），无权返回 None。"""
     if agent is None:
@@ -163,8 +175,8 @@ def agent_project_access(agent, project) -> Optional[str]:
             pass
         return None
 
-    # 个人项目，或未绑定 workspace 的历史 Agent：要求其 owner/creator 是项目成员
-    owner_id = getattr(agent, "owner_id", None) or getattr(agent, "creator_user_id", None)
+    # 个人项目，或未绑定 workspace 的历史 Agent：要求其归属用户是项目成员
+    owner_id = _agent_owner_user_id(agent)
     if owner_id is not None and user_id_can_view_project(owner_id, project):
         return "owner"
     return None
@@ -185,7 +197,7 @@ def agent_can_edit_project(agent, project) -> bool:
         return False
     if source == "workspace":
         return True
-    owner_id = getattr(agent, "owner_id", None) or getattr(agent, "creator_user_id", None)
+    owner_id = _agent_owner_user_id(agent)
     if owner_id is None:
         return False
     project = _coerce_project(project)
@@ -193,13 +205,13 @@ def agent_can_edit_project(agent, project) -> bool:
 
 
 def agent_project_role(agent, project) -> Optional[ProjectMemberRole]:
-    """Agent 获得项目访问权时，按其 owner/creator 的项目角色映射（工作区 Agent 为 MEMBER）。"""
+    """Agent 获得项目访问权时，按其归属用户的角色映射（工作区 Agent 为 MEMBER）。"""
     source = agent_project_access(agent, project)
     if source is None:
         return None
     if source == "workspace":
         return ProjectMemberRole.MEMBER
-    owner_id = getattr(agent, "owner_id", None) or getattr(agent, "creator_user_id", None)
+    owner_id = _agent_owner_user_id(agent)
     return get_user_id_project_role(owner_id, project) or ProjectMemberRole.MEMBER
 
 

@@ -109,9 +109,7 @@ def broadcast_message(agent_id):
 
         # Create a notification for each recipient agent's owner/creator
         for recipient in recipients:
-            recipient_user_id = (
-                recipient.owner_id or recipient.creator_user_id or current_user.id
-            )
+            recipient_user_id = recipient.effective_owner_user_id() or current_user.id
             Notification.create_notification(
                 user_id=recipient_user_id,
                 event_type=f"agent_broadcast_{event_type}",
@@ -245,9 +243,7 @@ def send_agent_message(from_agent_id, to_agent_id):
                 },
             )
 
-        recipient_user_id = (
-            to_agent.owner_id or to_agent.creator_user_id or current_user.id
-        )
+        recipient_user_id = to_agent.effective_owner_user_id() or current_user.id
 
         # Create persistent notification for the target Agent's owner/creator
         Notification.create(
