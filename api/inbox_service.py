@@ -145,7 +145,7 @@ def _agent_display_name(agent: Optional[Agent]) -> str:
 
 
 def _agent_owner_user_id(agent: Agent) -> Optional[int]:
-    return agent.owner_id or agent.creator_user_id
+    return agent.effective_owner_user_id()
 
 
 def _agent_profile(agent_id: int) -> Optional[PersonalAgentProfile]:
@@ -444,7 +444,7 @@ def _assert_can_communicate(sender: Actor, recipient: Actor) -> None:
             and sender_agent.workspace_id == recipient_agent.workspace_id):
         return
     sender_projects = accessible_user_project_ids(
-        db.session.get(User, sender_agent.owner_id or sender_agent.creator_user_id)
+        db.session.get(User, _agent_owner_user_id(sender_agent))
     )
     for pid in sender_projects:
         project = db.session.get(Project, pid)

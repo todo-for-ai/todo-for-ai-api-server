@@ -175,6 +175,15 @@ class Agent(BaseModel):
 
         return data
 
+    def effective_owner_user_id(self):
+        """Agent 的归属用户：``owner_id`` 优先，缺失时回退 ``creator_user_id``。
+
+        设计依据见 ``docs/design/2027-01-02-role-model-redesign.md`` 第一节：
+        ``workspace_id`` 只表示运行时容器，不表示归属；归属用户只有这一种解析方式，
+        各调用点不得再各写一遍 ``owner_id or creator_user_id``。
+        """
+        return self.owner_id or self.creator_user_id
+
     def heartbeat(self):
         """记录心跳；离线状态的 Agent 恢复为活跃。"""
         self.last_seen_at = datetime.utcnow()
