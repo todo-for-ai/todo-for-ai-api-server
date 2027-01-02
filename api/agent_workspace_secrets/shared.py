@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 
 from models import Agent, AgentSecret, Project
+from services.agent_project_grants import effective_agent_project_ids
 
 from ..base import ApiResponse
 
@@ -73,16 +74,7 @@ def normalize_project_id_for_selector(workspace_id, raw_project_id):
 
 
 def allowed_project_id_set(agent):
-    values = agent.allowed_project_ids or []
-    if not isinstance(values, list):
-        values = [values]
-    result = set()
-    for value in values:
-        try:
-            result.add(int(value))
-        except (TypeError, ValueError):
-            continue
-    return result
+    return effective_agent_project_ids(agent)
 
 
 def resolve_target_agent_ids_by_selector(workspace_id, owner_agent_id, selector_mode, selector_project_id):

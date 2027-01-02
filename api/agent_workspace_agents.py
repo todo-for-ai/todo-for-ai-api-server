@@ -13,6 +13,10 @@ from .agent_common import (
     write_agent_audit,
 )
 from .agent_access_control import ensure_agent_detail_access
+from services.agent_project_grants import (
+    effective_agent_project_ids,
+    set_agent_project_grants,
+)
 
 
 agent_workspace_agents_bp = Blueprint('agent_workspace_agents', __name__)
@@ -36,7 +40,9 @@ FLOAT_FIELDS = {'temperature', 'top_p'}
 INT_FIELDS = {'max_output_tokens', 'context_window_tokens', 'max_concurrency', 'max_retry', 'timeout_seconds', 'heartbeat_interval_seconds'}
 BOOL_FIELDS = {'runner_enabled'}
 JSON_OBJECT_FIELDS = {'response_style', 'tool_policy', 'memory_policy', 'handoff_policy', 'sandbox_policy', 'notification_channels', 'working_schedule'}
-JSON_LIST_FIELDS = {'capability_tags', 'allowed_project_ids'}
+JSON_LIST_FIELDS = {'capability_tags'}
+# 跨项目授权不再写 JSON 列：这是关系表 agent_project_grants 的专属字段。
+GRANT_LIST_FIELDS = {'allowed_project_ids'}
 
 
 def _normalize_working_schedule(raw_value):
@@ -96,6 +102,8 @@ def _normalized_value(field, raw_value):
         return lowered in {'1', 'true', 'yes', 'on'}
     if field in JSON_OBJECT_FIELDS:
         return raw_value or {}
+    if field in GRANT_LIST_FIELDS:
+        return raw_value or []
     if field in JSON_LIST_FIELDS:
         return raw_value or []
     if isinstance(raw_value, str):
@@ -189,7 +197,6 @@ def create_agent(workspace_id):
         homepage_url=data.get('homepage_url', ''),
         contact_email=data.get('contact_email', ''),
         capability_tags=data.get('capability_tags') or [],
-        allowed_project_ids=data.get('allowed_project_ids') or [],
         llm_provider=data.get('llm_provider', ''),
         llm_model=data.get('llm_model', ''),
         temperature=_normalize_float(data.get('temperature'), 0.7),
@@ -220,6 +227,11 @@ def create_agent(workspace_id):
     )
     db.session.add(agent)
     db.session.flush()
+
+    # 跨项目授权只写关系表（agent_project_grants）；JSON 列保留但不再作为写入真相。
+    project_ids = data.get('allowed_project_ids')
+    if project_ids:
+        set_agent_project_grants(agent, project_ids, granted_by_user_id=user.id)
 
     _create_soul_snapshot(agent, user, data.get('change_summary') or 'initial version')
 
@@ -289,14 +301,25 @@ def update_agent(workspace_id, agent_id):
             return ApiResponse.error('Invalid status', 400).to_response()
 
     for field in AGENT_EDITABLE_FIELDS:
-        if field in data:
-            old_value = getattr(agent, field)
-            normalized_value = _normalized_value(field, data[field])
-            setattr(agent, field, normalized_value)
-            if old_value != normalized_value:
-                updated_fields.append(field)
-                if field == 'soul_markdown':
-                    soul_changed = True
+        if field not in data or field in GRANT_LIST_FIELDS:
+            continue
+        old_value = getattr(agent, field)
+        normalized_value = _normalized_value(field, data[field])
+        setattr(agent, field, normalized_value)
+        if old_value != normalized_value:
+            updated_fields.append(field)
+            if field == 'soul_markdown':
+                soul_changed = True
+
+    if 'allowed_project_ids' in data:
+        current_grants = effective_agent_project_ids(agent)
+        desired_grants = {
+            int(pid) for pid in (_normalized_value('allowed_project_ids', data['allowed_project_ids']) or [])
+            if str(pid).isdigit()
+        }
+        if desired_grants != current_grants:
+            set_agent_project_grants(agent, desired_grants, granted_by_user_id=user.id)
+            updated_fields.append('allowed_project_ids')
 
     if updated_fields:
         agent.config_version = (agent.config_version or 1) + 1

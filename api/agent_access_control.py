@@ -24,7 +24,7 @@ def _to_int_set(raw_values) -> Set[int]:
 
 
 def _normalize_agent_project_ids(agent: Agent, workspace_id: int) -> Set[int]:
-    project_ids = _to_int_set(agent.allowed_project_ids)
+    project_ids = set(agent.effective_project_ids())
     if not project_ids:
         return set()
 

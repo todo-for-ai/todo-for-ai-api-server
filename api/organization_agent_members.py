@@ -16,6 +16,7 @@ from core.auth import unified_auth_required, get_current_user
 from .base import ApiResponse, validate_json_request
 from .agent_common import agent_session_required, write_agent_audit
 from api.organizations.events import record_organization_event
+from services.agent_project_grants import set_agent_project_grants
 
 organization_agent_members_bp = Blueprint('organization_agent_members', __name__)
 
@@ -77,12 +78,16 @@ def create_organization_agent(organization_id):
         name=data['name'].strip(),
         description=data.get('description', ''),
         capability_tags=data.get('capability_tags') or [],
-        allowed_project_ids=data.get('allowed_project_ids') or [],
         status=AgentStatus.ACTIVE,
         created_by=current_user.email,
     )
     db.session.add(agent)
     db.session.flush()
+
+    # 跨项目授权只写关系表（agent_project_grants）；JSON 列保留但不再作为写入真相。
+    project_ids = data.get('allowed_project_ids')
+    if project_ids:
+        set_agent_project_grants(agent, project_ids, granted_by_user_id=current_user.id)
 
     member = OrganizationAgentMember(
         organization_id=organization_id,

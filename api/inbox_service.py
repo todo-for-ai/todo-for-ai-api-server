@@ -490,12 +490,8 @@ def can_actor_access_task(actor: Actor, task: Optional[Task]) -> bool:
         return True
 
     if project is not None:
-        allowed_ids: Set[int] = set()
-        for value in (agent.allowed_project_ids or []):
-            try:
-                allowed_ids.add(int(value))
-            except (TypeError, ValueError):
-                continue
+        from services.agent_project_grants import effective_agent_project_ids
+        allowed_ids: Set[int] = effective_agent_project_ids(agent)
         workspace_ok = (
             not agent.workspace_id
             or project.organization_id == agent.workspace_id
