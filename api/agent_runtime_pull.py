@@ -22,6 +22,7 @@ from models import (
 from .base import ApiResponse, validate_json_request
 from .agent_common import generate_id, now_utc, write_agent_audit, agent_session_required
 from services.agent_working_schedule import evaluate_working_window
+from services.agent_project_grants import effective_agent_project_ids
 from services.workspace_runtime_policy import check_dispatch_capacity
 from services.budget_service import check_budgets, raise_budget_exceeded
 from services.lease_policy import effective_lease_ttl
@@ -123,7 +124,7 @@ def _build_agent_profile(agent):
         'display_name': agent.display_name or '',
         'description': agent.description or '',
         'capability_tags': agent.capability_tags or [],
-        'allowed_project_ids': agent.allowed_project_ids or [],
+        'allowed_project_ids': sorted(effective_agent_project_ids(agent)),
         'llm_provider': agent.llm_provider or '',
         'llm_model': agent.llm_model or '',
         'temperature': float(agent.temperature) if agent.temperature is not None else None,
@@ -170,8 +171,9 @@ def _build_personal_agent_ref(agent):
 
 
 def _resolve_accessible_project_ids(agent):
-    if agent.allowed_project_ids:
-        return [int(pid) for pid in agent.allowed_project_ids if str(pid).isdigit()]
+    granted = effective_agent_project_ids(agent)
+    if granted:
+        return sorted(granted)
     # None means no project restriction (omit the .in_(...) filter)
     return None
 

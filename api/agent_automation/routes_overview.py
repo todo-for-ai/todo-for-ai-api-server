@@ -157,8 +157,7 @@ def get_auto_run_overview(workspace_id):
             'runner_enabled': bool(agent.runner_enabled),
             'auto_run_enabled': True,
             'active_leases': agent_active_lease_count(agent.id),
-            'allowed_project_ids': [int(p) for p in (agent.allowed_project_ids or [])
-                                    if str(p).isdigit()],
+            'allowed_project_ids': sorted(agent.effective_project_ids()),
             'last_block': last_block,
             # 便于列表/纯文本消费方直接读一行原因；语义等同 last_block['gate_label']
             'last_block_reason': (last_block['gate_label'] if last_block else None),

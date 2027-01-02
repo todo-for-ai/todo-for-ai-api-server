@@ -174,7 +174,7 @@ def get_project_overview(project_id: int):
                     "avatar_url": agent.avatar_url,
                     "execution_mode": agent.execution_mode,
                     "sandbox_profile": agent.sandbox_profile,
-                    "explicitly_allowed": bool(agent.allowed_project_ids),
+                    "explicitly_allowed": bool(agent.effective_project_ids()),
                     "access_source": agent_project_access(agent, project),
                     "has_active_lease": agent.id in active_lease_agent_ids,
                     "role": (

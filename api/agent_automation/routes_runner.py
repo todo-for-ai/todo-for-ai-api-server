@@ -1,6 +1,7 @@
 """Runner config routes for agent automation."""
 
 from models import db
+from services.agent_project_grants import effective_agent_project_ids
 from core.auth import unified_auth_required, get_current_user
 from ..base import ApiResponse, validate_json_request
 from ..agent_common import ensure_agent_manage_access
@@ -15,7 +16,7 @@ def _auto_run_scope(agent):
 
     allowed_project_ids 为空表示整个 workspace（组织）；非空则只在这些项目内生效。
     """
-    project_ids = [int(pid) for pid in (agent.allowed_project_ids or []) if str(pid).isdigit()]
+    project_ids = sorted(effective_agent_project_ids(agent))
     scope = {
         'workspace_id': agent.workspace_id,
         'project_ids': project_ids,

@@ -56,6 +56,7 @@ from .agent_soul_version import AgentSoulVersion
 from .agent_secret import AgentSecret
 from .agent_secret_share import AgentSecretShare
 from .agent_secret_grant import AgentSecretGrant
+from .agent_project_grant import AgentProjectGrant
 from .llm_gateway_token import LlmGatewayToken
 from .secret_audit import SecretAuditLog, SecretAuditAction, SecretApprovalRequest
 from .agent_key import AgentKey
@@ -233,6 +234,7 @@ __all__ = [
     'AgentSecret',
     'AgentSecretShare',
     'AgentSecretGrant',
+    'AgentProjectGrant',
     'LlmGatewayToken',
     'SecretAuditLog',
     'SecretAuditAction',

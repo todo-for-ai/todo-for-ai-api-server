@@ -30,6 +30,7 @@ from services.role_ladder import (  # noqa: E402  (纯映射模块，无反向�
     max_project_role,
     organization_project_role_floor,
 )
+from services.agent_project_grants import effective_agent_project_ids  # noqa: E402
 
 PROJECT_VIEW_ROLES = {
     ProjectMemberRole.OWNER,
@@ -126,16 +127,13 @@ def user_id_can_view_project(user_id, project) -> bool:
 
 
 def _agent_allowed_project_ids(agent) -> set:
-    raw = getattr(agent, "allowed_project_ids", None) or []
-    if not isinstance(raw, (list, tuple, set)):
-        raw = [raw]
-    result = set()
-    for value in raw:
-        try:
-            result.add(int(value))
-        except (TypeError, ValueError):
-            continue
-    return result
+    """Agent 被显式授权的项目 id 集合（双读：先 ``agent_project_grants`` 表，表为空回退旧 JSON 列）。
+
+    空集合保留历史语义：「未配置项目限制」= 整个组织可见，由调用方解释。
+    """
+    if agent is None:
+        return set()
+    return effective_agent_project_ids(agent)
 
 
 def _agent_status_value(agent) -> str:

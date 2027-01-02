@@ -499,7 +499,7 @@ class AgentRuntimeController(RuntimeProvider):
 
         def _allows_project(candidate):
             """授权的项目范围为 [] 时表示整个 workspace（组织）。"""
-            allowed = [int(pid) for pid in (candidate.allowed_project_ids or []) if str(pid).isdigit()]
+            allowed = sorted(candidate.effective_project_ids())
             if not allowed:
                 return True
             if not task.project_id:

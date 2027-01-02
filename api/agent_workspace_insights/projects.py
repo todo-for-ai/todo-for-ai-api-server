@@ -4,6 +4,7 @@ from sqlalchemy import case, func
 
 from core.auth import get_current_user, unified_auth_required
 from models import AgentTaskAttempt, AgentTaskAttemptState, Project, Task, TaskLog, db
+from services.agent_project_grants import effective_agent_project_ids
 
 from ..agent_access_control import ensure_agent_detail_access
 from ..base import ApiResponse, get_request_args
@@ -29,7 +30,7 @@ def list_agent_projects(workspace_id: int, agent_id: int):
     sort_by = args.get('sort_by') or 'last_activity_at'
     sort_order = args.get('sort_order') or 'desc'
 
-    allowed_project_ids = set(_value_to_int_list(agent.allowed_project_ids))
+    allowed_project_ids = effective_agent_project_ids(agent)
 
     attempt_stats_rows = (
         db.session.query(
