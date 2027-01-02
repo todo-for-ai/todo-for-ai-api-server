@@ -26,6 +26,11 @@ from models import (
     db,
 )
 
+from services.role_ladder import (  # noqa: E402  (纯映射模块，无反向依赖)
+    max_project_role,
+    organization_project_role_floor,
+)
+
 PROJECT_VIEW_ROLES = {
     ProjectMemberRole.OWNER,
     ProjectMemberRole.ADMIN,
@@ -205,14 +210,25 @@ def agent_can_edit_project(agent, project) -> bool:
 
 
 def agent_project_role(agent, project) -> Optional[ProjectMemberRole]:
-    """Agent 获得项目访问权时，按其归属用户的角色映射（工作区 Agent 为 MEMBER）。"""
+    """Agent 获得项目访问权时，按其归属用户的角色映射出的项目档位。
+
+    ``workspace`` 来源不再一律返回 MEMBER：取归属用户在项目所属组织中的组织角色，
+    按 ``role_ladder.ORGANIZATION_ROLE_TO_PROJECT_ROLE``（4.2 显式映射）映射为项目
+    角色下限，再与归属用户的显式项目成员角色取较高档；无组织角色时仍回退 MEMBER。
+    """
     source = agent_project_access(agent, project)
     if source is None:
         return None
-    if source == "workspace":
-        return ProjectMemberRole.MEMBER
+    project = _coerce_project(project)
+    if project is None:
+        return None
     owner_id = _agent_owner_user_id(agent)
-    return get_user_id_project_role(owner_id, project) or ProjectMemberRole.MEMBER
+    owner = db.session.get(User, int(owner_id)) if owner_id is not None else None
+    owner_project_role = get_user_project_role(owner, project) if owner else None
+    if source == "workspace":
+        org_floor = organization_project_role_floor(owner, project)
+        return max_project_role(org_floor, owner_project_role) or ProjectMemberRole.MEMBER
+    return owner_project_role or ProjectMemberRole.MEMBER
 
 
 def validate_project_participants(project, participants: Iterable) -> Optional[str]:
