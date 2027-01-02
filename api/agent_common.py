@@ -48,38 +48,44 @@ def get_workspace_or_404(workspace_id):
 
 
 def ensure_workspace_access(user, workspace):
-    if not user or not user.can_access_organization(workspace):
+    """访问判定委托 ``services.workspace_access.can_access_workspace``。
+
+    HTTP 层只负责把布尔结果翻译成 403，规则本身不在 api 层。
+    """
+    from services.workspace_access import can_access_workspace
+
+    if not can_access_workspace(user, workspace):
         return ApiResponse.forbidden('Access denied').to_response()
     return None
 
 
 def ensure_agent_manage_access(user, agent):
+    """能否管理该 Agent：Agent 归属用户本人，或所在工作区的 owner/admin。
+
+    Agent 归属走 ``Agent.effective_owner_user_id()``（owner_id 优先、
+    回退 creator_user_id），与其它调用点保持同一解析口径。
+    """
+    from services.workspace_access import can_manage_workspace
+
     if not user:
         return ApiResponse.forbidden('Access denied').to_response()
 
-    if agent.creator_user_id == user.id:
+    if agent.effective_owner_user_id() == user.id:
         return None
 
-    role = user.get_organization_role(agent.workspace)
-    if role in {'owner', 'admin'}:
+    if can_manage_workspace(user, getattr(agent, 'workspace', None)):
         return None
 
     return ApiResponse.forbidden('Access denied').to_response()
 
 
 def ensure_workspace_manage_access(user, workspace):
-    """Check if user has owner or admin role in the workspace (for batch operations)."""
-    if not user:
+    """管理工作区（批量操作等）：委托 ``services.workspace_access.can_manage_workspace``。"""
+    from services.workspace_access import can_manage_workspace
+
+    if not can_manage_workspace(user, workspace):
         return ApiResponse.forbidden('Access denied').to_response()
-
-    if workspace.owner_id == user.id:
-        return None
-
-    role = user.get_organization_role(workspace)
-    if role in {'owner', 'admin'}:
-        return None
-
-    return ApiResponse.forbidden('Access denied').to_response()
+    return None
 
 
 def _to_int_optional(raw_value: Any) -> Optional[int]:
