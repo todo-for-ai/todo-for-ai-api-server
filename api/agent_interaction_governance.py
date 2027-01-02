@@ -9,6 +9,7 @@ from models import AgentTaskEvent, db
 
 from .agent_common import ensure_workspace_access, get_workspace_or_404, now_utc, write_agent_audit
 from .base import ApiResponse, validate_json_request
+from services.workspace_access import can_manage_workspace
 
 
 agent_interaction_governance_bp = Blueprint('agent_interaction_governance', __name__)
@@ -49,8 +50,7 @@ def decide_interaction_approval(workspace_id: int, task_id: int, interaction_id:
     if access_err:
         return access_err
 
-    role = str(user.get_organization_role(workspace) or '').strip().lower()
-    if role not in {'owner', 'admin'}:
+    if not can_manage_workspace(user, workspace):
         return ApiResponse.forbidden('Only workspace owner/admin can approve interactions').to_response()
 
     data = validate_json_request(required_fields=['decision'], optional_fields=['reason'])

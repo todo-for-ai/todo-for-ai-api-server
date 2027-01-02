@@ -87,7 +87,7 @@ def client_sessions_auth_required(f):
                 agent = db.session.get(Agent, agent_session.agent_id)
                 status = str(getattr(agent.status, 'value', agent.status)).lower() if agent else ''
                 if agent is not None and status == 'active':
-                    owner_id = agent.owner_id or agent.creator_user_id
+                    owner_id = agent.effective_owner_user_id()
                     user = db.session.get(User, owner_id) if owner_id else None
                     if user is not None and user.is_active():
                         g.current_token = None

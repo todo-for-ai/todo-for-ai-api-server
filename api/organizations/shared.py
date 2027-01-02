@@ -114,6 +114,44 @@ def _resolve_role_ids_from_payload(organization_id, data, default_role_key=None)
     return role_ids
 
 
+def _create_member_with_roles(organization, user_id, role_ids, created_by='system',
+                              invited_by=None, joined_at=None, status=None):
+    """组织成员的唯一创建/复活入口：先写 role_bindings，再由绑定回算缓存。
+
+    设计依据见 ``docs/design/2027-01-02-role-model-redesign.md`` 第四节：
+    ``organization_member_roles`` 是角色唯一真相，``organization_members.role``
+    只是派生缓存。因此本函数**不接受 role 参数**，任何调用点都无法绕过绑定直写枚举。
+
+    已存在成员的场景走「复活」分支（状态改为 ACTIVE、更新邀请人与加入时间），
+    随后同样重算缓存，避免出现「绑定改了、缓存还是旧值」的旁路。
+    """
+    existing = OrganizationMember.query.filter_by(
+        organization_id=organization.id,
+        user_id=user_id,
+    ).first()
+
+    if existing is not None:
+        existing.status = status or OrganizationMemberStatus.ACTIVE
+        if invited_by is not None:
+            existing.invited_by = invited_by
+        existing.joined_at = joined_at or datetime.utcnow()
+        member = existing
+    else:
+        # 不传 role：取模型默认值（MEMBER），随后由绑定回算覆盖
+        member = OrganizationMember.create(
+            organization_id=organization.id,
+            user_id=user_id,
+            status=status or OrganizationMemberStatus.ACTIVE,
+            invited_by=invited_by,
+            joined_at=joined_at or datetime.utcnow(),
+            created_by=created_by,
+        )
+
+    db.session.flush()
+    _replace_member_roles(member, role_ids or [], created_by=created_by)
+    return member
+
+
 def _replace_member_roles(member, role_ids, created_by='system'):
     OrganizationMemberRole.query.filter_by(member_id=member.id).delete()
     for role_id in role_ids:

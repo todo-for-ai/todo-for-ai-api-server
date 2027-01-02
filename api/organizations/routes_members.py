@@ -9,7 +9,6 @@ from models import (
     User,
     Organization,
     OrganizationMember,
-    OrganizationRole,
     OrganizationMemberStatus,
     OrganizationRoleDefinition,
     OrganizationMemberRole,
@@ -19,6 +18,7 @@ from core.auth import unified_auth_required, get_current_user
 
 from . import organizations_bp
 from .shared import (
+    _create_member_with_roles,
     _ensure_system_roles,
     _resolve_role_ids_from_payload,
     _replace_member_roles,
@@ -102,27 +102,14 @@ def invite_organization_member(organization_id):
         if owner_role and owner_role.id in (role_ids or []):
             return ApiResponse.error("Cannot assign owner role through invite API", 400).to_response()
 
-        member = OrganizationMember.query.filter_by(
-            organization_id=organization_id,
-            user_id=target_user.id
-        ).first()
-        if member:
-            member.status = OrganizationMemberStatus.ACTIVE
-            member.invited_by = current_user.id
-            member.joined_at = datetime.utcnow()
-        else:
-            member = OrganizationMember.create(
-                organization_id=organization_id,
-                user_id=target_user.id,
-                role=OrganizationRole.MEMBER,
-                status=OrganizationMemberStatus.ACTIVE,
-                invited_by=current_user.id,
-                joined_at=datetime.utcnow(),
-                created_by=current_user.email,
-            )
-            db.session.flush()
-
-        _replace_member_roles(member, role_ids or [], created_by=current_user.email)
+        member = _create_member_with_roles(
+            organization,
+            user_id=target_user.id,
+            role_ids=role_ids or [],
+            created_by=current_user.email,
+            invited_by=current_user.id,
+            joined_at=datetime.utcnow(),
+        )
 
         record_organization_event(
             organization_id=organization_id,

@@ -139,7 +139,7 @@ class Agent(BaseModel):
             if role_template
             else None
         )
-        data['allowed_project_ids'] = self.allowed_project_ids or []
+        data['allowed_project_ids'] = sorted(self.effective_project_ids())
         data['response_style'] = self.response_style or {}
         data['tool_policy'] = self.tool_policy or {}
         data['memory_policy'] = self.memory_policy or {}
@@ -174,6 +174,24 @@ class Agent(BaseModel):
             }
 
         return data
+
+    def effective_owner_user_id(self):
+        """Agent 的归属用户：``owner_id`` 优先，缺失时回退 ``creator_user_id``。
+
+        设计依据见 ``docs/design/2027-01-02-role-model-redesign.md`` 第一节：
+        ``workspace_id`` 只表示运行时容器，不表示归属；归属用户只有这一种解析方式，
+        各调用点不得再各写一遍 ``owner_id or creator_user_id``。
+        """
+        return self.owner_id or self.creator_user_id
+
+    def effective_project_ids(self):
+        """生效的授权项目 id 集合（双读：先 ``agent_project_grants`` 表，表为空回退本列）。
+
+        唯一实现在 ``services/agent_project_grants.py``；这里只是模型侧的同语义入口，
+        方便 ``to_dict`` / 序列化与调用方不依赖额外 import 就能拿到授权范围。
+        """
+        from services.agent_project_grants import effective_agent_project_ids
+        return effective_agent_project_ids(self)
 
     def heartbeat(self):
         """记录心跳；离线状态的 Agent 恢复为活跃。"""

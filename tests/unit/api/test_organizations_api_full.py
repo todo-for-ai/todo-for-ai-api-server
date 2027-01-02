@@ -908,8 +908,10 @@ class TestErrorFallbacks:
         _seed_system_roles(env["org"])
         invitee = _uh("in")
         db.session.commit()
-        from api.organizations import routes_members as rm
-        monkeypatch.setattr(rm, "_replace_member_roles", self._boom)
+        # 成员创建已收敛到 shared._create_member_with_roles，
+        # 绑定写入失败仍应整体回滚并返回 500，故注入点随之下移到 shared。
+        from api.organizations import shared as org_shared
+        monkeypatch.setattr(org_shared, "_replace_member_roles", self._boom)
         resp = client.post(
             f"{env['base']}/organizations/{env['org'].id}/members/invite",
             headers=env["headers"], json={"email": invitee.email})

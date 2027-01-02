@@ -10,7 +10,6 @@ from models import (
     OrganizationMember,
     OrganizationAgentMember,
     OrganizationAgentMemberStatus,
-    OrganizationRole,
     OrganizationMemberStatus,
     OrganizationRoleDefinition,
     OrganizationMemberRole,
@@ -24,6 +23,7 @@ from . import organizations_bp
 from .shared import (
     _accessible_org_query,
     _compute_primary_role_from_keys,
+    _create_member_with_roles,
     _ensure_system_roles,
     _get_user_org_roles_map,
     _invalidate_org_users,
@@ -208,29 +208,22 @@ def create_organization():
         )
         db.session.flush()
 
-        owner_member = OrganizationMember.create(
-            organization_id=organization.id,
-            user_id=current_user.id,
-            role=OrganizationRole.OWNER,
-            status=OrganizationMemberStatus.ACTIVE,
-            invited_by=current_user.id,
-            joined_at=datetime.utcnow(),
-            created_by=current_user.email,
-        )
-        db.session.flush()
-
         _ensure_system_roles(organization.id, created_by=current_user.email)
         owner_role = OrganizationRoleDefinition.query.filter_by(
             organization_id=organization.id,
             key='owner'
         ).first()
-        if owner_role:
-            OrganizationMemberRole.create(
-                organization_id=organization.id,
-                member_id=owner_member.id,
-                role_id=owner_role.id,
-                created_by=current_user.email,
-            )
+
+        # 成员与其角色绑定统一走 shared 的唯一入口：member.role 由绑定回算，
+        # 这里不再裸写 OrganizationRole.OWNER。
+        owner_member = _create_member_with_roles(
+            organization,
+            user_id=current_user.id,
+            role_ids=[owner_role.id] if owner_role else [],
+            created_by=current_user.email,
+            invited_by=current_user.id,
+            joined_at=datetime.utcnow(),
+        )
 
         record_organization_event(
             organization_id=organization.id,

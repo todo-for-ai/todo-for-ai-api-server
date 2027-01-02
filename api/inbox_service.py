@@ -145,7 +145,7 @@ def _agent_display_name(agent: Optional[Agent]) -> str:
 
 
 def _agent_owner_user_id(agent: Agent) -> Optional[int]:
-    return agent.owner_id or agent.creator_user_id
+    return agent.effective_owner_user_id()
 
 
 def _agent_profile(agent_id: int) -> Optional[PersonalAgentProfile]:
@@ -444,7 +444,7 @@ def _assert_can_communicate(sender: Actor, recipient: Actor) -> None:
             and sender_agent.workspace_id == recipient_agent.workspace_id):
         return
     sender_projects = accessible_user_project_ids(
-        db.session.get(User, sender_agent.owner_id or sender_agent.creator_user_id)
+        db.session.get(User, _agent_owner_user_id(sender_agent))
     )
     for pid in sender_projects:
         project = db.session.get(Project, pid)
@@ -490,12 +490,8 @@ def can_actor_access_task(actor: Actor, task: Optional[Task]) -> bool:
         return True
 
     if project is not None:
-        allowed_ids: Set[int] = set()
-        for value in (agent.allowed_project_ids or []):
-            try:
-                allowed_ids.add(int(value))
-            except (TypeError, ValueError):
-                continue
+        from services.agent_project_grants import effective_agent_project_ids
+        allowed_ids: Set[int] = effective_agent_project_ids(agent)
         workspace_ok = (
             not agent.workspace_id
             or project.organization_id == agent.workspace_id

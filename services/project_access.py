@@ -26,6 +26,12 @@ from models import (
     db,
 )
 
+from services.role_ladder import (  # noqa: E402  (纯映射模块，无反向依赖)
+    max_project_role,
+    organization_project_role_floor,
+)
+from services.agent_project_grants import effective_agent_project_ids  # noqa: E402
+
 PROJECT_VIEW_ROLES = {
     ProjectMemberRole.OWNER,
     ProjectMemberRole.ADMIN,
@@ -121,16 +127,13 @@ def user_id_can_view_project(user_id, project) -> bool:
 
 
 def _agent_allowed_project_ids(agent) -> set:
-    raw = getattr(agent, "allowed_project_ids", None) or []
-    if not isinstance(raw, (list, tuple, set)):
-        raw = [raw]
-    result = set()
-    for value in raw:
-        try:
-            result.add(int(value))
-        except (TypeError, ValueError):
-            continue
-    return result
+    """Agent 被显式授权的项目 id 集合（双读：先 ``agent_project_grants`` 表，表为空回退旧 JSON 列）。
+
+    空集合保留历史语义：「未配置项目限制」= 整个组织可见，由调用方解释。
+    """
+    if agent is None:
+        return set()
+    return effective_agent_project_ids(agent)
 
 
 def _agent_status_value(agent) -> str:
@@ -138,6 +141,18 @@ def _agent_status_value(agent) -> str:
     if hasattr(status, "value"):
         return str(status.value).lower()
     return str(status or "").lower()
+
+
+def _agent_owner_user_id(agent) -> Optional[int]:
+    """Agent 归属用户（``owner_id`` 优先，回退 ``creator_user_id``）。
+
+    唯一入口在 ``models/agent.py`` 的 ``Agent.effective_owner_user_id()``；
+    这里是 services 层对外的同语义包装，便于本模块内部复用。
+    """
+    resolver = getattr(agent, "effective_owner_user_id", None)
+    if callable(resolver):
+        return resolver()
+    return getattr(agent, "owner_id", None) or getattr(agent, "creator_user_id", None)
 
 
 def agent_project_access(agent, project) -> Optional[str]:
@@ -163,8 +178,8 @@ def agent_project_access(agent, project) -> Optional[str]:
             pass
         return None
 
-    # 个人项目，或未绑定 workspace 的历史 Agent：要求其 owner/creator 是项目成员
-    owner_id = getattr(agent, "owner_id", None) or getattr(agent, "creator_user_id", None)
+    # 个人项目，或未绑定 workspace 的历史 Agent：要求其归属用户是项目成员
+    owner_id = _agent_owner_user_id(agent)
     if owner_id is not None and user_id_can_view_project(owner_id, project):
         return "owner"
     return None
@@ -185,7 +200,7 @@ def agent_can_edit_project(agent, project) -> bool:
         return False
     if source == "workspace":
         return True
-    owner_id = getattr(agent, "owner_id", None) or getattr(agent, "creator_user_id", None)
+    owner_id = _agent_owner_user_id(agent)
     if owner_id is None:
         return False
     project = _coerce_project(project)
@@ -193,14 +208,25 @@ def agent_can_edit_project(agent, project) -> bool:
 
 
 def agent_project_role(agent, project) -> Optional[ProjectMemberRole]:
-    """Agent 获得项目访问权时，按其 owner/creator 的项目角色映射（工作区 Agent 为 MEMBER）。"""
+    """Agent 获得项目访问权时，按其归属用户的角色映射出的项目档位。
+
+    ``workspace`` 来源不再一律返回 MEMBER：取归属用户在项目所属组织中的组织角色，
+    按 ``role_ladder.ORGANIZATION_ROLE_TO_PROJECT_ROLE``（4.2 显式映射）映射为项目
+    角色下限，再与归属用户的显式项目成员角色取较高档；无组织角色时仍回退 MEMBER。
+    """
     source = agent_project_access(agent, project)
     if source is None:
         return None
+    project = _coerce_project(project)
+    if project is None:
+        return None
+    owner_id = _agent_owner_user_id(agent)
+    owner = db.session.get(User, int(owner_id)) if owner_id is not None else None
+    owner_project_role = get_user_project_role(owner, project) if owner else None
     if source == "workspace":
-        return ProjectMemberRole.MEMBER
-    owner_id = getattr(agent, "owner_id", None) or getattr(agent, "creator_user_id", None)
-    return get_user_id_project_role(owner_id, project) or ProjectMemberRole.MEMBER
+        org_floor = organization_project_role_floor(owner, project)
+        return max_project_role(org_floor, owner_project_role) or ProjectMemberRole.MEMBER
+    return owner_project_role or ProjectMemberRole.MEMBER
 
 
 def validate_project_participants(project, participants: Iterable) -> Optional[str]:
